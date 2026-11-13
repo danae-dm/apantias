@@ -181,29 +181,44 @@ def test_mask_bad_slopes_rejects_nan() -> None:
 
 
 def test_apply_pixelwise() -> None:
-    """apply_pixelwise processes each pixel's time series to return parameters.
-
-    Input (n_frames, n_pixels) chunked as (n_frames, 1) produces output
-    (n_pixels * k,) where k is the function's output dimension. The output
-    can be reshaped to (n_pixels, k) then to spatial dimensions.
-    """
+    """apply_pixelwise processes each pixel's time series and returns shaped output."""
     n_frames, n_pixels = 4, 6  # 2x3 grid
     data: npt.NDArray[np.float64] = np.arange(n_frames * n_pixels, dtype=np.float64).reshape(n_frames, n_pixels)
-    d = da.from_array(data, chunks=(n_frames, 1))  # type: ignore[reportArgumentType]  # one chunk per pixel
+    d = _from_array(data, chunks=(n_frames, n_pixels))
 
     def func(t: npt.NDArray[Any]) -> npt.NDArray[Any]:
         return np.array([t.max() - t.min(), np.mean(t)])  # 2 parameters per pixel
 
-    result = apply_pixelwise(d, func)  # type: ignore[reportUnknownArgumentType]
+    result = apply_pixelwise(d, func, n_params=2, n_tiles=2)
 
-    # Result is flattened (n_pixels * k,)
     computed = result.compute()  # type: ignore[assignment]
-    assert computed.shape == (n_pixels * 2,)
+    assert computed.shape == (n_pixels, 2)
     expected = np.empty((n_pixels, 2), dtype=np.float64)
     for p in range(n_pixels):
         series = data[:, p]
         expected[p, 0] = series.max() - series.min()
         expected[p, 1] = series.mean()
-    # Reshape to compare
-    computed_reshaped = computed.reshape(n_pixels, 2)  # type: ignore[union-attr]
-    np.testing.assert_allclose(computed_reshaped, expected)  # type: ignore[call-overload]
+    np.testing.assert_allclose(computed, expected)  # type: ignore[call-overload]
+
+
+def test_apply_pixelwise_3d() -> None:
+    """apply_pixelwise handles 3D (frames, rows, cols) input."""
+    n_frames, n_rows, n_cols = 5, 4, 4
+    data: npt.NDArray[np.float64] = np.arange(n_frames * n_rows * n_cols, dtype=np.float64).reshape(
+        n_frames, n_rows, n_cols
+    )
+    d = _from_array(data, chunks=(n_frames, n_rows, n_cols))
+
+    def func(t: npt.NDArray[Any]) -> npt.NDArray[Any]:
+        return np.array([t.mean(), t.std()])
+
+    result = apply_pixelwise(d, func, n_params=2, n_tiles=4)
+
+    computed = result.compute()  # type: ignore[assignment]
+    assert computed.shape == (n_rows, n_cols, 2)
+    expected = np.empty((n_rows, n_cols, 2), dtype=np.float64)
+    for i in range(n_rows):
+        for j in range(n_cols):
+            expected[i, j, 0] = data[:, i, j].mean()
+            expected[i, j, 1] = data[:, i, j].std()
+    np.testing.assert_allclose(computed, expected)  # type: ignore[call-overload]

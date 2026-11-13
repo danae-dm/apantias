@@ -63,7 +63,7 @@ def log_likelihood(params: NDArray[np.float64], data: NDArray[np.float64]) -> fl
         - mu_spacing: distance between consecutive means
         - sigma: common standard deviation (must be > 0)
     data
-        Input data (1D array).
+        Input data (1D array). Assumed finite (callers should drop NaNs/inf).
 
     Returns
     -------
@@ -71,6 +71,9 @@ def log_likelihood(params: NDArray[np.float64], data: NDArray[np.float64]) -> fl
         Negative log-likelihood (for minimization).
         Returns inf if parameters are invalid.
     """
+    if not np.all(np.isfinite(params)):
+        return np.inf
+
     w1, w2, mu1, mu_spacing, sigma = params
 
     # Check parameter validity
@@ -156,9 +159,10 @@ def fit_three_gaussian_mixture(
     Use `scipy.optimize.minimize` directly for more control.
     """
     data = np.asarray(data).ravel()
+    data = data[np.isfinite(data)]
 
     if len(data) < 10:
-        raise ValueError("At least 10 data points are recommended for reliable fitting.")
+        raise ValueError("At least 10 finite data points are recommended for reliable fitting.")
 
     # Default initial guess
     if initial_guess is None:
@@ -277,13 +281,14 @@ def fit_to_pixel_params(data: NDArray[np.float64]) -> NDArray[np.float64]:
     """Fit 3-Gaussian mixture to pixel time series and return flat parameter array.
 
     This function is designed for use with ``apply_pixelwise``. It takes a pixel's
-    time series and returns a 1D array of fitted parameters.
+    time series, ignores NaN values, and returns a 1D array of fitted parameters.
+    If the fit cannot be performed (e.g. too few finite values or optimization
+    failure), an array of NaNs is returned instead of raising.
 
     Parameters
     ----------
     data
-        Pixel time series of shape (n_frames,). Each value represents the signal
-        for that frame at this pixel.
+        Pixel time series of shape (n_frames,). NaN values are ignored.
 
     Returns
     -------
@@ -291,10 +296,14 @@ def fit_to_pixel_params(data: NDArray[np.float64]) -> NDArray[np.float64]:
         Fitted parameters of shape (7,):
         [w1, w2, w3, mu1, mu2, mu3, sigma]
     """
-    result = fit_three_gaussian_mixture(data)
+    try:
+        result = fit_three_gaussian_mixture(data)
+    except Exception:
+        return np.full(7, np.nan, dtype=np.float64)
+
     # Type: ignore because result is a dict with object values
     params = get_fitted_parameters(result["params"])  # type: ignore[call-arg]
-    return np.array(
+    fitted = np.array(
         [
             params["weights"][0],  # type: ignore[index]
             params["weights"][1],  # type: ignore[index]
@@ -306,6 +315,9 @@ def fit_to_pixel_params(data: NDArray[np.float64]) -> NDArray[np.float64]:
         ],
         dtype=np.float64,
     )
+    if not np.all(np.isfinite(fitted)):
+        return np.full(7, np.nan, dtype=np.float64)
+    return fitted
 
 
 __all__: list[str] = [

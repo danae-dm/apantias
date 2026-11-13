@@ -4,6 +4,7 @@
 # is a dask Array, so strict unknown-type checks are relaxed here.
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 
+import math
 from collections.abc import Callable
 from typing import Any
 
@@ -12,59 +13,127 @@ import numpy as np
 import numpy.typing as npt
 
 
-def apply_pixelwise(
-    data: da.Array,
-    func: Callable[[npt.NDArray[Any]], npt.NDArray[Any]],
-) -> da.Array:
-    """Apply a custom function to each pixel's time series.
+def _divisors(n: int) -> list[int]:
+    """Return sorted divisors of ``n``."""
+    divs: set[int] = set()
+    for i in range(1, int(math.sqrt(n)) + 1):
+        if n % i == 0:
+            divs.add(i)
+            divs.add(n // i)
+    return sorted(divs)
+
+
+def _compute_tile_shape(spatial_shape: tuple[int, ...], n_tiles: int) -> tuple[int, ...]:
+    """Return a tile shape that yields approximately ``n_tiles`` spatial tiles.
+
+    The returned tile shape divides ``spatial_shape`` exactly. The search prefers
+    a total tile count close to ``n_tiles`` and, secondarily, tiles whose aspect
+    ratio is close to that of the spatial array.
 
     Parameters
     ----------
-    data : da.Array
-        Pixelwise data of shape (n_frames, n_pixels), chunked as (n_frames, 1)
-        - one chunk per pixel's time series.
-    func : callable
-        User function that takes a pixel's (n_frames,) time series and
-        returns an array of values (e.g., fitted parameters). Applied independently
-        to each pixel without loading the full array into memory.
+    spatial_shape:
+        Shape of the spatial axes (excluding the frame axis).
+    n_tiles:
+        Target number of spatial tiles.
+
+    Returns
+    -------
+    tuple[int, ...]
+        Tile shape with the same length as ``spatial_shape``.
+    """
+    n_spatial = int(np.prod(spatial_shape))
+    if n_tiles < 1:
+        raise ValueError("n_tiles must be >= 1")
+    if n_tiles > n_spatial:
+        n_tiles = n_spatial
+
+    if len(spatial_shape) == 1:
+        target = n_spatial / n_tiles
+        return (min(_divisors(n_spatial), key=lambda d: abs(math.log(d / target))),)
+
+    if len(spatial_shape) == 2:
+        n_rows, n_cols = spatial_shape
+        best: tuple[int, int] | None = None
+        best_score = float("inf")
+        target_area = n_spatial / n_tiles
+
+        for ty in _divisors(n_rows):
+            for tx in _divisors(n_cols):
+                actual_tiles = (n_rows // ty) * (n_cols // tx)
+                if actual_tiles == 0:
+                    continue
+                score = abs(actual_tiles - n_tiles) / n_tiles
+                score += 0.1 * abs(math.log((ty * tx) / target_area))
+                if score < best_score:
+                    best_score = score
+                    best = (ty, tx)
+        if best is None:
+            raise ValueError(f"Could not find a tile shape for {spatial_shape}")
+        return best
+
+    raise ValueError(f"apply_pixelwise supports 1D or 2D spatial shapes, got {spatial_shape}")
+
+
+def apply_pixelwise(
+    data: da.Array,
+    func: Callable[[npt.NDArray[Any]], npt.NDArray[Any]],
+    n_params: int,
+    *,
+    n_tiles: int = 1,
+) -> da.Array:
+    """Apply ``func`` to each pixel's time series.
+
+    Parameters
+    ----------
+    data:
+        2D array of shape ``(n_frames, n_pixels)`` or 3D array of shape
+        ``(n_frames, n_rows, n_cols)``.
+    func:
+        Function that takes a 1D time series of shape ``(n_frames,)`` and returns
+        a 1D array of shape ``(n_params,)``.
+    n_params:
+        Number of scalar values returned by ``func`` for each pixel.
+    n_tiles:
+        Target number of spatial tiles (Dask tasks). The actual number may differ
+        slightly when ``n_tiles`` does not factor cleanly into the spatial
+        dimensions. ``n_tiles=1`` means one task processes all pixels.
 
     Returns
     -------
     da.Array
-        Output array of shape (n_pixels * k,) where k is the function's output dimension.
-        Reshape to (n_pixels, k) then to (n_rows, n_cols, k) as needed.
-
-    Notes
-    -----
-    This function processes each pixel's time series independently.
-    For 3D input (n_frames, n_rows, n_cols), reshape to (n_frames, n_rows * n_cols)
-    and chunk as (n_frames, 1) before calling this function. After processing,
-    reshape the output:
-
-        result = apply_pixelwise(d, func)
-        result = result.reshape(n_rows * n_cols, k)
-        result = result.reshape(n_rows, n_cols, k)
+        2D input -> shape ``(n_pixels, n_params)``.
+        3D input -> shape ``(n_rows, n_cols, n_params)``.
     """
+    if n_params < 1:
+        raise ValueError("n_params must be >= 1")
 
-    def _apply_to_pixel(chunk: npt.NDArray[Any]) -> npt.NDArray[Any]:
-        if chunk.size == 0:
-            return np.empty((1,), dtype=np.float64)
-        series = chunk.squeeze()  # (n_frames,) after squeezing singleton dim
-        result = np.asarray(func(series))
-        return result
+    ndim = len(data.shape)
+    if ndim not in (2, 3):
+        raise ValueError(f"Input must be 2D or 3D, got {ndim}D")
 
-    # 2D input: (n_frames, n_pixels) with chunks (n_frames, 1)
-    if len(data.shape) != 2:
-        raise ValueError(f"Input must be 2D, got {len(data.shape)}D")
+    n_frames = int(data.shape[0])
+    spatial_shape = tuple(int(s) for s in data.shape[1:])
+    tile_shape = _compute_tile_shape(spatial_shape, n_tiles)
 
-    # Drop axis 0 (frames), output is flattened (n_pixels * k,)
-    result = da.map_blocks(  # type: ignore[reportUnknownMemberType]
-        _apply_to_pixel,
-        data,
-        dtype=float,
+    rechunked = data.rechunk((n_frames, *tile_shape))  # type: ignore[reportArgumentType]
+
+    def _apply_to_block(block: npt.NDArray[Any]) -> npt.NDArray[Any]:
+        block_spatial = block.shape[1:]
+        out = np.empty((*block_spatial, n_params), dtype=np.float64)
+        for idx in np.ndindex(*block_spatial):
+            series = block[(slice(None), *idx)]
+            out[idx] = np.asarray(func(series))
+        return out
+
+    return da.map_blocks(  # type: ignore[reportUnknownMemberType]
+        _apply_to_block,
+        rechunked,
+        chunks=(*tile_shape, n_params),
         drop_axis=0,
+        new_axis=len(spatial_shape),
+        dtype=np.float64,
     )
-    return result
 
 
 __all__: list[str] = ["apply_pixelwise"]
