@@ -4,6 +4,29 @@ Guidance for AI coding agents working in this repository. Zed may read this file
 from the workspace root and inject it as project context; keep it accurate and up
 to date.
 
+## How this file works
+
+This file is the single source of truth for how the `apantias` project is
+structured, which tools are used, and how code should be written and verified.
+When you start a Zed agent session, this context is injected automatically.
+The agent must follow the conventions, commands, and guardrails listed here
+unless the user explicitly overrides them in chat.
+
+## Agent workflow for every task
+
+When implementing a feature or fix, the agent should:
+
+1. Use the project layout and module responsibilities described in [Layout](#layout).
+2. Follow the conventions in [Conventions](#conventions).
+3. Prefer the native tools listed in [Tool reference](#tool-reference) over
+   shelling out.
+4. After making changes, run the verification steps in [Verifying changes](#verifying-changes),
+   starting with the narrowest checks (e.g., single file diagnostics) and
+   progressing to broader ones.
+5. If a proposed implementation would require changing any convention, tool,
+   project rule, or this file itself, pause and ask the user for approval
+   before proceeding.
+
 ## Project
 
 `apantias` is a Python (>= 3.12) library for analyzing data from the **DANAE
@@ -131,7 +154,7 @@ they appear in your tool list:
 ## Verifying changes
 
 1. After editing Python files, run `diagnostics` on the changed file
-   (e.g. `diagnostics {"path": "src/apantias/foo.py"}`). The path-less
+   (e.g., `diagnostics {"path": "src/apantias/foo.py"}`). The path-less
    `diagnostics {}` gives a project summary, but may only surface diagnostics
    for files already analyzed by the language server. If the summary is empty
    but you expect warnings, run `uv run pyright <path>` and
@@ -142,15 +165,29 @@ they appear in your tool list:
    broader suites.
 5. Run `uv run pytest -m "not slow"` to skip slow Dask-heavy tests.
 
-## Maintaining This AGENTS.md
+## Maintaining this AGENTS.md
 
-- The agent may propose improvements to `AGENTS.md` whenever necessary for
-  correctness, reliability, or changing project/tooling needs.
-- **Before modifying `AGENTS.md`, the agent must ask the user for explicit
+- This file is the source of truth for project conventions. The agent may
+  propose improvements whenever necessary for correctness, reliability, or
+  changing project/tooling needs.
+- **Before modifying this file, the agent must ask the user for explicit
   approval** using the session's `ask_user` tool.
-- The agent must not edit `AGENTS.md` until approval is received.
-- If `ask_user` is unavailable, explain the proposed change in chat and wait for
-  explicit user approval before proceeding.
+- The agent must not edit this file until approval is received.
+- If `ask_user` is unavailable, explain the proposed change in chat and wait
+  for explicit user approval before proceeding.
+
+### Changes that require user approval
+
+The following are examples of changes that must be approved before the agent
+edits this file or applies them to the project:
+
+- Adding, removing, or replacing a tool (e.g., switching from `ruff` to another
+  linter, or from `pytest` to another test runner).
+- Changing the project directory layout or module responsibilities.
+- Relaxing settings validation rules such as `extra="forbid"`.
+- Changing the Python version, pyright mode, or lint rule set.
+- Adding new external dependencies or dependency categories.
+- Changing CI commands or the release process.
 
 ## Guardrails & gotchas
 
