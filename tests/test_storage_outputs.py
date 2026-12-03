@@ -56,16 +56,6 @@ def test_default_stage_is_not_archived(pipeline: Pipeline) -> None:
     assert pipeline.stage("a").is_archived is False
 
 
-def test_selectors_split_archived_and_non_archived(pipeline: Pipeline) -> None:
-    pipeline.declare("median", _tiny_array(), "desc", tags=[ARCHIVE])
-    pipeline.declare("signals", _tiny_array(), "desc", tags=[ARCHIVE])
-    pipeline.declare("slopes", _tiny_array(), "desc", tags=[ARCHIVE])
-    pipeline.declare("internal", _tiny_array(), "desc")
-
-    # Archived includes all archived stages.
-    assert [s.name for s in pipeline.archived()] == ["median", "signals", "slopes"]
-
-
 def test_stage_array_can_be_replaced_in_place(pipeline: Pipeline, tmp_path: Path) -> None:
     """Materialization replaces stage.array; later lookups see the new handle."""
     lazy = _tiny_array()

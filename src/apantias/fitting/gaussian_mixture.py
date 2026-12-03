@@ -3,6 +3,10 @@
 Provides specialized fitting routines for multi-Gaussian models with constraints.
 """
 
+# scipy ships incomplete stubs for scipy.optimize.minimize and scipy.stats.norm,
+# so strict-mode "unknown type" checks are relaxed in this module.
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
 from __future__ import annotations
 
 import numpy as np

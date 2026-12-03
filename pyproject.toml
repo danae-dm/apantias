@@ -59,7 +59,6 @@ extend-select = ["E", "W", "I", "B", "UP"]
 venvPath = "."
 venv = ".venv"
 typeCheckingMode = "strict"
-reportPrivateImportLevel = "warning"
 # Relax strict checking for dask/zarr which have incomplete stubs
 reportMissingTypeStubs = "none"
 reportUnknownMemberType = "warning"

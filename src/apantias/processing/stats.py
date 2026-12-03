@@ -7,7 +7,7 @@
 import dask.array as da
 import numpy as np
 
-from .axis import FRAME, REP, ROW
+from .axis import COL, FRAME, REP
 
 _MAD_SCALE = 1.4826  # scales MAD to approximate std for normal data
 
@@ -60,16 +60,17 @@ def compute_offset_corr(data_f: da.Array, offset: da.Array) -> da.Array:
 
 
 def compute_common_modes(data: da.Array) -> da.Array:
-    """Compute common-mode signal per frame, row and repetition.
+    """Compute the common-mode signal per frame, readout line and repetition.
 
     Args:
         data: Frame-chunked data with shape (n_frames, n_rows, n_reps, n_cols).
 
     Returns:
-        Common-mode signal with shape (n_frames, n_reps, n_cols).
-        This is the median across the row axis (axis 1).
+        Common-mode signal with shape (n_frames, n_rows, n_reps): the median
+        across the pixel (column) axis, i.e. one value per frame, readout line
+        and repetition. ``subtract`` broadcasts this back over the columns.
     """
-    return da.median(data, axis=ROW)  # type: ignore[reportUnknownMemberType]
+    return da.median(data, axis=COL)  # type: ignore[reportUnknownMemberType]
 
 
 def compute_slopes(data: da.Array) -> da.Array:

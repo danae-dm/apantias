@@ -4,6 +4,10 @@ Visualization functions intended for interactive Jupyter use and for
 producing publication-style figures from analysis outputs.
 """
 
+# matplotlib ships incomplete stubs for parts of the Axes API, so strict-mode
+# "unknown type" checks are relaxed in this module.
+# pyright: reportUnknownMemberType=false, reportUnknownArgumentType=false
+
 from collections.abc import Callable
 from typing import Any, Protocol, cast
 

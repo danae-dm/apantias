@@ -5,8 +5,11 @@ import numpy.typing as npt
 import pytest
 
 from apantias.fitting.gaussian_mixture import (
+    evaluate_pdf,
     fit_three_gaussian_mixture,
     fit_to_pixel_params,
+    get_fitted_parameters,
+    log_likelihood,
 )
 
 
@@ -103,3 +106,44 @@ def test_fit_to_pixel_params_returns_nan_for_insufficient_data() -> None:
 
     assert params.shape == (7,)
     assert np.all(np.isnan(params))
+
+
+def test_log_likelihood_returns_inf_for_invalid_params() -> None:
+    """Invalid parameter vectors must return inf (a barrier for the optimizer)."""
+    data = np.array([0.0, 1.0, 2.0], dtype=np.float64)
+    # sigma <= 0
+    assert log_likelihood(np.array([0.3, 0.3, 0.0, 1.0, 0.0]), data) == np.inf
+    # spacing <= 0
+    assert log_likelihood(np.array([0.3, 0.3, 0.0, 0.0, 0.5]), data) == np.inf
+    # weights sum above one
+    assert log_likelihood(np.array([0.6, 0.5, 0.0, 1.0, 0.5]), data) == np.inf
+    # non-finite parameter
+    assert log_likelihood(np.array([0.3, 0.3, 0.0, 1.0, np.nan]), data) == np.inf
+
+
+def test_log_likelihood_finite_for_valid_params() -> None:
+    data = _make_three_gaussian_data(n=200)
+    value = log_likelihood(np.array([0.3, 0.3, -2.0, 2.0, 0.5]), data)
+    assert np.isfinite(value)
+
+
+def test_get_fitted_parameters_mapping() -> None:
+    """Raw parameters are expanded to weights, equidistant means and sigma."""
+    params = np.array([0.2, 0.3, 1.0, 2.0, 0.5], dtype=np.float64)
+
+    out = get_fitted_parameters(params)
+
+    assert out["weights"] == pytest.approx([0.2, 0.3, 0.5])
+    assert out["means"] == pytest.approx([1.0, 3.0, 5.0])
+    assert out["sigma"] == pytest.approx(0.5)
+    assert out["spacing"] == pytest.approx(2.0)
+
+
+def test_evaluate_pdf_integrates_to_one() -> None:
+    """The mixture PDF is normalised, so it integrates to ~1 over the line."""
+    params = np.array([0.3, 0.3, 0.0, 2.0, 0.5], dtype=np.float64)
+    x = np.linspace(-10.0, 10.0, 200_001)
+    density = evaluate_pdf(x, params)
+
+    integral = float(np.sum(density) * (x[1] - x[0]))
+    assert integral == pytest.approx(1.0, abs=1e-3)

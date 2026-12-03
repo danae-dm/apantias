@@ -1,8 +1,13 @@
-"""Tests for apantias.storage helpers and zarr utilities."""
+"""Tests for apantias.storage helpers and zarr utilities.
+
+Geometry is deliberately asymmetric (rows != cols) wherever the detector layout
+is involved, so a transposed spatial axis is observable.
+"""
 
 # Tests import package-internal helpers and exercise Zarr's runtime API, which
 # has incomplete stubs in strict mode.
 # pyright: reportPrivateUsage=false, reportUnknownMemberType=false, reportUnknownVariableType=false
+# pyright: reportUnknownArgumentType=false
 
 from pathlib import Path
 
@@ -12,7 +17,7 @@ import numpy as np
 import pytest
 import zarr
 
-from apantias.settings import RangeSpec
+from apantias.settings import AnalysisSettings, FrameSettings, RangeSpec
 from apantias.storage._helpers import (
     _frame_chunk_size,
     _parse_bin_frames,
@@ -20,7 +25,14 @@ from apantias.storage._helpers import (
     _resolve_range_indices,
 )
 from apantias.storage.hdf5 import load_h5_dataset, split_h5_dataset_path
-from apantias.storage.zarr import _blosc_codecs, _parse_zarr_path, get_chunk_info
+from apantias.storage.zarr import (
+    _blosc_codecs,
+    _parse_zarr_path,
+    _sharded_frame_codecs,
+    get_chunk_info,
+    h5_to_zarr,
+    print_store_info,
+)
 
 
 def test_resolve_range_indices() -> None:
@@ -34,6 +46,12 @@ def test_frame_chunk_size() -> None:
     assert _frame_chunk_size(200, 64, 64, 100 * 1024 * 1024) == 60
     # Tiny target falls back to 1
     assert _frame_chunk_size(200, 64, 64, 1) == 1
+
+
+def test_frame_chunk_size_asymmetric() -> None:
+    # bytes_per_frame = rows * nreps * cols * 2 = 3 * 2 * 4 * 2 = 48
+    assert _frame_chunk_size(2, 3, 4, 480) == 10  # 10 frames exactly -> 10
+    assert _frame_chunk_size(2, 3, 4, 479) == 9  # below 10, no rounding applied
 
 
 def test_parse_zarr_path() -> None:
@@ -95,6 +113,25 @@ def test_load_h5_dataset_missing_dataset(tmp_path: Path) -> None:
         load_h5_dataset(h5_file, "nope")
 
 
+def test_load_h5_dataset_auto_detect_no_datasets(tmp_path: Path) -> None:
+    h5_file = tmp_path / "empty.h5"
+    with h5py.File(h5_file, "w") as f:
+        f.create_group("only_a_group")
+
+    with pytest.raises(ValueError, match="exactly one dataset"):
+        load_h5_dataset(h5_file)
+
+
+def test_load_h5_dataset_auto_detect_multiple_datasets(tmp_path: Path) -> None:
+    h5_file = tmp_path / "multi.h5"
+    with h5py.File(h5_file, "w") as f:
+        f.create_dataset("a", data=np.zeros((2, 2)))
+        f.create_dataset("b", data=np.zeros((2, 2)))
+
+    with pytest.raises(ValueError, match="exactly one dataset"):
+        load_h5_dataset(h5_file)
+
+
 def test_load_h5_dataset_no_h5py_objects_in_graph(tmp_path: Path) -> None:
     """Regression: a lazily wrapped h5py dataset broke distributed pickling.
 
@@ -116,15 +153,49 @@ def test_get_chunk_info(tmp_path: Path) -> None:
     zarr.open_array(
         str(path),
         mode="w",
-        shape=(10, 8, 4, 8),
-        chunks=(5, 8, 4, 8),
+        shape=(10, 7, 4, 6),
+        chunks=(5, 7, 4, 6),
         dtype="uint16",
         zarr_format=3,
         codecs=_blosc_codecs(),
     )
     outer, inner = get_chunk_info(str(path))
-    assert outer == (5, 8, 4, 8)
+    assert outer == (5, 7, 4, 6)
     assert inner is None
+
+
+def test_get_chunk_info_sharded(tmp_path: Path) -> None:
+    """A sharding codec exposes a distinct inner chunk shape."""
+    path = tmp_path / "sharded.zarr"
+    zarr.open_array(
+        str(path),
+        mode="w",
+        shape=(8, 3, 2, 5),
+        chunks=(4, 3, 2, 5),
+        dtype="uint16",
+        zarr_format=3,
+        codecs=_sharded_frame_codecs((4, 1, 2, 5)),
+    )
+    outer, inner = get_chunk_info(str(path))
+    assert outer == (4, 3, 2, 5)
+    assert inner == (4, 1, 2, 5)
+
+
+def test_print_store_info(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = tmp_path / "store.zarr"
+    zarr.open_array(
+        str(path),
+        mode="w",
+        shape=(10, 7, 4, 6),
+        chunks=(5, 7, 4, 6),
+        dtype="uint16",
+        zarr_format=3,
+        codecs=_blosc_codecs(),
+    )
+    print_store_info(str(path))
+    captured = capsys.readouterr().out
+    assert str(path) in captured
+    assert "chunk" in captured
 
 
 def test_parse_bin_frames(tmp_path: Path) -> None:
@@ -237,81 +308,92 @@ def test_read_frame_batch_asymmetric(tmp_path: Path) -> None:
 
 
 def test_h5_to_zarr_sign_flip_true(tmp_path: Path) -> None:
-    """Test h5_to_zarr with raw_sign_flip=True: data should be negated and dtype should be int32 or float32."""
-    from apantias.settings import AnalysisSettings, FrameSettings, RangeSpec
-    from apantias.storage.zarr import h5_to_zarr
-
-    # Create a minimal HDF5 file with known data
-    # Layout: (n_frames, n_rows, n_reps, n_cols) = (1, 2, 2, 2)
+    """Test h5_to_zarr with raw_sign_flip=True: data should be negated and dtype should be float32."""
+    # Layout: (n_frames, n_rows, n_reps, n_cols) = (2, 3, 2, 4) -> rows != cols.
     h5_path = tmp_path / "input.h5"
-    data = np.array([[[[100, 200], [300, 400]], [[500, 600], [700, 800]]]], dtype=np.uint16)
+    data = np.arange(2 * 3 * 2 * 4, dtype=np.uint16).reshape(2, 3, 2, 4)
     with h5py.File(h5_path, "w") as f:
         f.create_dataset("data", data=data)
 
     zarr_path = tmp_path / "output.zarr/dataset"
 
-    # Create settings with raw_sign_flip=True
-    config = AnalysisSettings(
-        h5_file=h5_path,
-        zarr_temp=tmp_path / "temp.zarr",
-        h5_archive=tmp_path / "archive.h5",
-        raw_sign_flip=True,
-        nreps_range=RangeSpec(start=0, stop=-1, step=1),
-        frames_range=RangeSpec(start=0, stop=-1, step=1),
-    )
-    # Match the actual data shape: (1, 2, 2, 2)
-    frame = FrameSettings(n_frames=1, n_rows=2, n_reps=2, n_cols=2)
+    config = AnalysisSettings(raw_sign_flip=True)
+    frame = FrameSettings(n_frames=2, n_rows=3, n_reps=2, n_cols=4)
 
-    # Run h5_to_zarr
     result_path = h5_to_zarr(h5_path, str(zarr_path), frame, config)
 
-    # Verify the output
     z = zarr.open_array(str(result_path), mode="r")
     result = np.asarray(z[:])
 
-    # Data should be negated (100->-100, 200->-200, etc.)
     expected = data.astype(np.float32) * -1
     np.testing.assert_array_equal(result, expected)
-
-    # dtype should be float32 (simpler choice for sign-flipped data)
     assert result.dtype == np.dtype("float32"), f"Expected float32, got {result.dtype}"
 
 
 def test_h5_to_zarr_sign_flip_false(tmp_path: Path) -> None:
     """Test h5_to_zarr with raw_sign_flip=False: data should be unchanged, dtype uint16."""
-    from apantias.settings import AnalysisSettings, FrameSettings, RangeSpec
-    from apantias.storage.zarr import h5_to_zarr
-
-    # Create a minimal HDF5 file with known data
-    # Layout: (n_frames, n_rows, n_reps, n_cols) = (1, 2, 2, 2)
     h5_path = tmp_path / "input.h5"
-    data = np.array([[[[100, 200], [300, 400]], [[500, 600], [700, 800]]]], dtype=np.uint16)
+    data = np.arange(2 * 3 * 2 * 4, dtype=np.uint16).reshape(2, 3, 2, 4)
     with h5py.File(h5_path, "w") as f:
         f.create_dataset("data", data=data)
 
     zarr_path = tmp_path / "output.zarr/dataset"
 
-    # Create settings with raw_sign_flip=False
-    config = AnalysisSettings(
-        h5_file=h5_path,
-        zarr_temp=tmp_path / "temp.zarr",
-        h5_archive=tmp_path / "archive.h5",
-        raw_sign_flip=False,
-        nreps_range=RangeSpec(start=0, stop=-1, step=1),
-        frames_range=RangeSpec(start=0, stop=-1, step=1),
-    )
-    # Match the actual data shape: (1, 2, 2, 2)
-    frame = FrameSettings(n_frames=1, n_rows=2, n_reps=2, n_cols=2)
+    config = AnalysisSettings(raw_sign_flip=False)
+    frame = FrameSettings(n_frames=2, n_rows=3, n_reps=2, n_cols=4)
 
-    # Run h5_to_zarr
     result_path = h5_to_zarr(h5_path, str(zarr_path), frame, config)
 
-    # Verify the output
     z = zarr.open_array(str(result_path), mode="r")
     result = np.asarray(z[:])
 
-    # Data should be unchanged (uint16)
     np.testing.assert_array_equal(result, data)
-
-    # dtype should be uint16
     assert result.dtype == np.dtype("uint16"), f"Expected uint16, got {result.dtype}"
+
+
+def test_h5_to_zarr_slicing(tmp_path: Path) -> None:
+    """frames_range and nreps_range select the written subset in order."""
+    h5_path = tmp_path / "input.h5"
+    data = np.arange(6 * 3 * 4 * 5, dtype=np.uint16).reshape(6, 3, 4, 5)
+    with h5py.File(h5_path, "w") as f:
+        f.create_dataset("data", data=data)
+
+    frame = FrameSettings(n_frames=6, n_rows=3, n_reps=4, n_cols=5)
+    analysis = AnalysisSettings(
+        raw_sign_flip=False,
+        nreps_range=RangeSpec(start=0, stop=2, step=1),
+        frames_range=RangeSpec(start=1, stop=5, step=2),
+    )
+
+    zarr_path = tmp_path / "sliced.zarr/ds"
+    result_path = h5_to_zarr(h5_path, str(zarr_path), frame, analysis)
+
+    result = np.asarray(zarr.open_array(str(result_path), mode="r")[:])
+    expected = data[[1, 3]][:, :, [0, 1], :]
+    assert result.shape == (2, 3, 2, 5)
+    np.testing.assert_array_equal(result, expected)
+
+
+def test_h5_to_zarr_batched_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The store_batch_size path writes the same data as the one-shot store."""
+
+    # Force one frame per chunk so multiple blocks exist and the batched
+    # da.store(regions=...) branch is actually exercised.
+    def _one_frame_chunk(*args: object, **kwargs: object) -> int:
+        return 1
+
+    monkeypatch.setattr("apantias.storage.zarr._frame_chunk_size", _one_frame_chunk)
+
+    h5_path = tmp_path / "input.h5"
+    data = np.arange(5 * 2 * 2 * 3, dtype=np.uint16).reshape(5, 2, 2, 3)
+    with h5py.File(h5_path, "w") as f:
+        f.create_dataset("data", data=data)
+
+    frame = FrameSettings(n_frames=5, n_rows=2, n_reps=2, n_cols=3)
+    analysis = AnalysisSettings(raw_sign_flip=False)
+
+    zarr_path = tmp_path / "batched.zarr/ds"
+    result_path = h5_to_zarr(h5_path, str(zarr_path), frame, analysis, store_batch_size=2)
+
+    result = np.asarray(zarr.open_array(str(result_path), mode="r")[:])
+    np.testing.assert_array_equal(result, data)

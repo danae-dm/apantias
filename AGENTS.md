@@ -1,0 +1,189 @@
+# AGENTS.md
+
+Guidance for AI coding agents working in this repository. Zed may read this file
+from the workspace root and inject it as project context; keep it accurate and up
+to date.
+
+## Project
+
+`apantias` is a Python (>= 3.12) library for analyzing data from the **DANAE
+experiment on HEPHY**. It loads a single `settings.yaml`, validates it, starts one
+Dask cluster, and runs one or more analysis pipelines over HDF5/Zarr data.
+
+## Environment & tooling
+
+- **Package manager:** [`uv`](https://docs.astral.sh/uv/). Go through `uv run`
+  so commands execute inside the project venv (`.venv`, Python 3.12).
+- **Lint/format:** `ruff` (config in `pyproject.toml`).
+  - `line-length = 120`
+  - Lint `extend-select = ["E", "W", "I", "B", "UP"]`
+  - `format.preview = true`
+- **Type check:** `pyright` in **strict** mode, with several relaxed
+  `reportUnknown*`/`reportOptional*` warnings for dask/zarr stub gaps.
+- **Tests:** `pytest`, `testpaths = ["tests"]`, `pythonpath = ["src"]`.
+- **Hooks:** `pre-commit` runs `ruff --fix`, `ruff-format`, then `uv run pytest -q`.
+
+### Resolved versions
+
+| Tool | Version | Source of truth |
+| --- | --- | --- |
+| Python | 3.12 | `.python-version` / `.venv` |
+| ruff | 0.15.2 | `uv.lock` / `.venv/bin/ruff` |
+| pyright | 1.1.414 | `uv.lock` / `.venv/bin/pyright` |
+| pytest | 9.1.1 | `uv.lock` / `.venv/bin/pytest` |
+| pre-commit | 4.7.0 | `uv.lock` |
+
+Re-check with `uv run <tool> --version`.
+
+## Layout
+
+```
+src/apantias/
+  __init__.py      # public API surface; reads version from installed metadata
+  settings.py      # Pydantic settings models + YAML load/validate/print
+  runtime/         # cluster init, resource detection (SLURM/cgroup/psutil)
+  preflight/       # PreflightValidator (runs outside the pipeline)
+  pipelines/       # StandardPipeline (accepts a Dask client)
+  processing/      # axis, rechunk, reductions, stats
+  storage/         # hdf5, zarr, bin, outputs, paths
+  fitting/         # gaussian_mixture
+  inspect/         # h5 inspection
+  plot/            # plotting (matplotlib/bokeh)
+tests/             # pytest suite mirroring the modules above
+```
+
+## Conventions
+
+- **Type hints everywhere.** pyright strict is enforced; annotate new code fully.
+  Prefer `from __future__ import annotations` and `TYPE_CHECKING` imports for
+type-only dependencies (as done in `pipelines/standard.py`).
+- **Style:** match surrounding code. Ruff enforces import order (`I`), f-strings
+  (`UP`), and common bugbears (`B`).
+- **Tests live in `tests/`** and are named `test_*.py`; test functions are typed
+  (`def test_x() -> None:`). Use `tmp_path` and `monkeypatch` fixtures.
+- **Test the detector layout with asymmetric geometry** (`n_rows != n_cols`)
+  wherever the `(n_frames, n_rows, n_reps, n_cols)` layout is involved, so a
+  transposed spatial axis is observable.
+- **Mark slow tests** with `@pytest.mark.slow` so they can be deselected.
+- **Public API** is re-exported through `src/apantias/__init__.py` (`__all__`).
+
+## Commands
+
+```bash
+uv sync --dev                 # install project + dev deps (may need network on first run)
+uv run pytest                 # full test suite (~30 s; starts a Dask cluster)
+uv run pytest -q              # quiet
+uv run pytest -m "not slow"   # skip tests marked slow
+uv run pytest tests/test_settings.py -k RangeSpec   # single file / test
+uv run ruff check src/apantias                # what CI runs
+uv run ruff check --fix .                     # autofix lint
+uv run ruff format --check src/apantias tests # verify formatting
+uv run ruff format src/apantias tests         # apply formatting
+uv run pyright                                # full-project type check (~12 s)
+uv run pre-commit run --all-files             # ruff --fix + ruff-format + pytest -q
+```
+
+CI (`.github/workflows/tests.yml`) runs `uv sync --dev`, then
+`uv run ruff check src/apantias`, then `uv run pytest`.
+
+## Tool reference
+
+Use the most specific tool for the job; avoid shelling out when a native tool
+exists.
+
+### Confirmed available tools
+
+These tools are available in this Zed agent session:
+
+- **Read / explore:** `read_file`, `list_directory`, `find_path`, `grep`.
+- **Edit:** `write_file` (create/overwrite), `edit_file` (targeted),
+  `copy_path`, `move_path`, `delete_path`, `create_directory`.
+- **Diagnostics:** `diagnostics` (LSP-backed pyright + ruff summaries).
+- **Execute:** `terminal` (sandboxed; see [Sandbox](#sandbox)).
+- **External:** `fetch` (URL → Markdown).
+- **Orchestration:** `spawn_agent`, `list_agents_and_models`.
+- **Interaction:** `ask_user`.
+
+### Profile-dependent / not confirmed in this session
+
+Tool availability depends on the active Zed agent profile. The following are
+**not** available in the current session; do not rely on them unless you verify
+they appear in your tool list:
+
+- LSP code actions: `go_to_definition`, `find_references`,
+  `get_code_actions`, `apply_code_action`, `rename_symbol`.
+- `search_web`, `create_thread`.
+
+## Zed/editor integration
+
+- **Language servers:** `pyright` and `ruff` are configured via `pyproject.toml`
+  (`[tool.pyright]` and `[tool.ruff]`). `ruff server` is the formatter.
+- **Config reuse:** `[tool.ruff]` and `[tool.pyright]` are read by both the
+  editor language servers and the CLI, so `diagnostics`, `uv run ruff`, and
+  `uv run pyright` should agree once the venv is synced.
+- **Virtualenv:** Zed auto-detects `.venv`. Keep it synced with `uv sync --dev`
+  so the editor uses the same `ruff` and `pyright-langserver` versions as CI.
+- **Verify after edits:** prefer the `diagnostics` tool for fast per-file
+  feedback. If it reports stale or missing diagnostics, run `uv run ruff check`
+  and `uv run pyright` directly.
+
+## Verifying changes
+
+1. After editing Python files, run `diagnostics` on the changed file
+   (e.g. `diagnostics {"path": "src/apantias/foo.py"}`). The path-less
+   `diagnostics {}` gives a project summary, but may only surface diagnostics
+   for files already analyzed by the language server. If the summary is empty
+   but you expect warnings, run `uv run pyright <path>` and
+   `uv run ruff check <path>` directly.
+2. Run `uv run ruff check src/apantias` to match CI.
+3. Run `uv run ruff format --check src/apantias tests` to verify formatting.
+4. Run targeted tests (e.g., `uv run pytest tests/test_settings.py -q`) before
+   broader suites.
+5. Run `uv run pytest -m "not slow"` to skip slow Dask-heavy tests.
+
+## Maintaining This AGENTS.md
+
+- The agent may propose improvements to `AGENTS.md` whenever necessary for
+  correctness, reliability, or changing project/tooling needs.
+- **Before modifying `AGENTS.md`, the agent must ask the user for explicit
+  approval** using the session's `ask_user` tool.
+- The agent must not edit `AGENTS.md` until approval is received.
+- If `ask_user` is unavailable, explain the proposed change in chat and wait for
+  explicit user approval before proceeding.
+
+## Guardrails & gotchas
+
+<a id="sandbox"></a>
+### Sandbox
+
+- The `terminal` tool is sandboxed. Network is off by default; `uv sync`/
+  `uv lock` need outbound access to `pypi.org` and `files.pythonhosted.org`
+  (request via `allow_hosts`).
+- Writes are limited to the project and `/tmp`; `.git` is read-only. Git commits,
+  branches, or tags require `unsandboxed: true`.
+
+### Project-specific rules
+
+- **Do not hand-edit generated artifacts:** `default.yaml` / `default*.json`,
+  `tests/fixtures/`, `*_data/`, `dist/`, and `.venv/` are gitignored. Generate
+  settings via `apantias.settings.load_config(None)` instead of writing YAML by hand.
+- **Settings are strict:** `extra="forbid"` and every non-excluded field must be
+  present in the YAML — `load_config` raises `ValueError` listing missing fields
+  rather than silently using defaults. When adding a setting, add it to the model
+  *and* to any test fixture YAML that asserts completeness.
+- **Version comes from installed package metadata** (`importlib.metadata`), so
+  the project must be installed (`uv sync`, i.e. `tool.uv.package = true`);
+  otherwise `__version__` falls back to `0.0.0+unknown`.
+- **Network** is required for `uv sync` and the first `pyright` run (it fetches
+  node). Offline, rely on the existing `.venv` and installed tools.
+- **Resource detection** (`runtime/resources.py`) reads SLURM env vars, cgroup
+  limits, then psutil; tests monkeypatch
+  `apantias.runtime.resources.get_resources` to avoid environment-dependent hangs.
+
+### Git
+
+- Do not commit, branch, or tag unless explicitly asked.
+
+## Review
+
+`CODEOWNERS` assigns all paths to `@shakamaran`.

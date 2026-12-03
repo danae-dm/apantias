@@ -43,6 +43,9 @@ def bin_to_h5(
     _logger.info("Found %d valid frames in %s", n_frames, bin_path)
 
     chunk_size = _frame_chunk_size(nreps, frame.rows, frame.cols, frame.target_chunk_bytes)
+    # A chunk must never exceed the dataset extent (h5py rejects chunk > shape),
+    # which can happen for small inputs where the target chunk size is large.
+    chunk_size = min(chunk_size, n_frames)
     filters = hdf5plugin.Blosc(cname="lz4", clevel=5, shuffle=1)
     shape = (n_frames, frame.rows, nreps, frame.cols)
     chunk_shape = (chunk_size, frame.rows, nreps, frame.cols)

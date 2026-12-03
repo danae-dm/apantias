@@ -1,10 +1,11 @@
 """Tests for apantias.runtime.cluster."""
 
+import socket
 from pathlib import Path
 
 import pytest
 
-from apantias.runtime.cluster import init, resolve_worker_memory
+from apantias.runtime.cluster import get_node_name, init, resolve_worker_memory
 
 
 def test_resolve_worker_memory_no_reduction() -> None:
@@ -51,6 +52,39 @@ def test_resolve_worker_memory_disabled_floor() -> None:
     )
     assert cores == 38
     assert per_worker == 3420
+
+
+def test_resolve_worker_memory_single_core() -> None:
+    """A single core always yields one worker with the full 90% share."""
+    cores, per_worker = resolve_worker_memory(cores=1, ram_mb=65536, min_worker_memory_mb=4096)
+    assert cores == 1
+    assert per_worker == int(65536 * 0.9)
+
+
+def test_resolve_worker_memory_exact_floor_not_reduced() -> None:
+    """Per-worker share exactly equal to the floor must not trigger a reduction."""
+    # 40960 * 0.9 / 9 == 4096 exactly.
+    cores, per_worker = resolve_worker_memory(cores=9, ram_mb=40960, min_worker_memory_mb=4096)
+    assert cores == 9
+    assert per_worker == 4096
+
+
+def test_resolve_worker_memory_just_below_floor_reduces() -> None:
+    """A share just under the floor (with RAM to spare) drops the worker count."""
+    # 40950 * 0.9 / 9 == 4095 -> below the 4096 floor.
+    cores, per_worker = resolve_worker_memory(cores=9, ram_mb=40950, min_worker_memory_mb=4096)
+    assert cores == 8
+    assert per_worker >= 4096
+
+
+def test_get_node_name_from_slurm(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SLURMD_NODENAME", "node-42")
+    assert get_node_name() == "node-42"
+
+
+def test_get_node_name_falls_back_to_hostname(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SLURMD_NODENAME", raising=False)
+    assert get_node_name() == socket.gethostname()
 
 
 def test_init_fails_with_insufficient_resources(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

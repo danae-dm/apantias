@@ -1,3 +1,7 @@
+# distributed ships incomplete stubs for LocalCluster/Scheduler, so strict-mode
+# "unknown type" checks are relaxed in this module.
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
 import logging
 import os
 from pathlib import Path
@@ -118,7 +122,9 @@ def init(
     _logger.info(f"Initialized Dask on {n_workers} workers.")
     _logger.info(f"Worker memory limit: {memory_limit} per worker.")
     if dashboard:
-        port = cluster.scheduler.port
+        scheduler = cluster.scheduler
+        assert scheduler is not None  # LocalCluster populates this once started
+        port = scheduler.port
         _logger.info("Dask dashboard running on port %d (localhost only)", port)
         _logger.info("SSH tunnel: ssh -N -L 8787:%s:%d user@cbe.vbc.ac.at", get_node_name(), port)
         _logger.info("Access in browser: http://localhost:8787")

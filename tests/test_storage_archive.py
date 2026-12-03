@@ -1,0 +1,60 @@
+"""Tests for the HDF5 archive writer (storage.hdf5)."""
+
+# h5py/zarr ship incomplete stubs; relax strict unknown-type checks here.
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+# pyright: reportPrivateUsage=false
+
+from pathlib import Path
+from typing import Any
+
+import dask.array as da
+import h5py  # pyright: ignore[reportMissingTypeStubs]
+import numpy as np
+import zarr
+
+from apantias.settings import AnalysisSettings, AppSettings
+from apantias.storage.hdf5 import _archive_chunk_shape, write_analysis_outputs_to_h5
+from apantias.storage.outputs import ARCHIVE, Pipeline
+
+
+def test_archive_chunk_shape_fits_single_chunk() -> None:
+    # 4*3*2*5 * 4 bytes = 480 bytes < 1 MB -> single chunk covering the array.
+    assert _archive_chunk_shape((4, 3, 2, 5), np.dtype("float32"), 10**6) == (4, 3, 2, 5)
+
+
+def test_archive_chunk_shape_chunks_along_frames() -> None:
+    # bytes_per_frame = 3*2*5*4 = 120; threshold 1200 -> 10 frames per chunk.
+    assert _archive_chunk_shape((1000, 3, 2, 5), np.dtype("float32"), 1200) == (10, 3, 2, 5)
+
+
+def test_archive_chunk_shape_empty_shape() -> None:
+    assert _archive_chunk_shape((), np.dtype("float64"), 100) == ()
+
+
+def test_write_analysis_outputs_to_h5(tmp_path: Path) -> None:
+    analysis = AnalysisSettings(zarr_temp=tmp_path / "temp.zarr")
+    pipeline = Pipeline(analysis)
+    data = np.arange(4 * 3 * 2 * 5, dtype="float32").reshape(4, 3, 2, 5)
+
+    arr = da.from_array(data, chunks=(4, 3, 2, 5))  # type: ignore[reportArgumentType]
+    pipeline.declare("median", arr, "Pixel median", tags=[ARCHIVE])
+    pipeline.declare("scratch", arr, "Intermediate not archived")
+
+    # write_analysis_outputs_to_h5 reads the archived stage from its zarr path.
+    zarr.open_array(
+        str(pipeline.path("median")), mode="w", shape=data.shape, chunks=data.shape, dtype="float32", zarr_format=3
+    )[:] = data
+
+    h5_path = tmp_path / "archive.h5"
+    write_analysis_outputs_to_h5(pipeline, h5_path, config=AppSettings(analysis=analysis))
+
+    with h5py.File(h5_path, "r") as f:
+        assert "median" in f
+        assert "scratch" not in f
+        ds: Any = f["median"]
+        assert tuple(ds.shape) == (4, 3, 2, 5)
+        assert ds.attrs["description"] == "Pixel median"
+        assert ds.compression == "gzip"  # single chunk -> gzip
+        assert tuple(ds.chunks) == (4, 3, 2, 5)
+        np.testing.assert_array_equal(np.asarray(ds[:]), data)
+        assert "settings" in f  # self-documenting archive
