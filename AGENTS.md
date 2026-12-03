@@ -21,7 +21,8 @@ Dask cluster, and runs one or more analysis pipelines over HDF5/Zarr data.
 - **Type check:** `pyright` in **strict** mode, with several relaxed
   `reportUnknown*`/`reportOptional*` warnings for dask/zarr stub gaps.
 - **Tests:** `pytest`, `testpaths = ["tests"]`, `pythonpath = ["src"]`.
-- **Hooks:** `pre-commit` runs `ruff --fix`, `ruff-format`, then `uv run pytest -q`.
+- **Hooks:** `pre-commit` runs `ruff --fix`, then `ruff-format` (tests are not run on
+  commit; run `uv run pytest` manually or in CI).
 
 ### Resolved versions
 
@@ -80,7 +81,7 @@ uv run ruff check --fix .                     # autofix lint
 uv run ruff format --check src/apantias tests # verify formatting
 uv run ruff format src/apantias tests         # apply formatting
 uv run pyright                                # full-project type check (~12 s)
-uv run pre-commit run --all-files             # ruff --fix + ruff-format + pytest -q
+uv run pre-commit run --all-files             # ruff --fix + ruff-format
 ```
 
 CI (`.github/workflows/tests.yml`) runs `uv sync --dev`, then
