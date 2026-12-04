@@ -67,7 +67,9 @@ src/apantias/
   settings.py      # Pydantic settings models + YAML load/validate/print
   runtime/         # cluster init, resource detection (SLURM/cgroup/psutil)
   preflight/       # PreflightValidator (runs outside the pipeline)
-  pipelines/       # StandardPipeline (accepts a Dask client)
+  pipelines/       # Analysis pipelines (one module per pipeline).
+                   # Each pipeline is a sequence of isolated stages:
+                   # read inputs from Zarr, compute via Dask, write output to Zarr.
   processing/      # axis, rechunk, reductions, stats
   storage/         # hdf5, zarr, bin, outputs, paths
   fitting/         # gaussian_mixture
@@ -90,6 +92,11 @@ type-only dependencies (as done in `pipelines/standard.py`).
   transposed spatial axis is observable.
 - **Mark slow tests** with `@pytest.mark.slow` so they can be deselected.
 - **Public API** is re-exported through `src/apantias/__init__.py` (`__all__`).
+- **Pipelines are step-isolated.** Every pipeline stage reads its inputs from the
+  Zarr store, performs one analysis operation on `da.Array`, and writes the result
+  back to Zarr. Do not build complex cross-stage dask computation graphs;
+  downstream stages reload upstream outputs with `da.from_zarr` rather than
+  reusing an in-memory graph. Optimize only after profiling proves a bottleneck.
 
 ## Commands
 
@@ -190,6 +197,23 @@ edits this file or applies them to the project:
 - Changing CI commands or the release process.
 
 ## Guardrails & gotchas
+
+### Pipeline architecture
+
+- **One analysis step per stage.** Each pipeline stage performs a single,
+  self-contained transformation of its inputs.
+- **Inputs come from Zarr.** Stages must read their inputs from upstream Zarr
+  outputs or from the raw Zarr produced by preprocessing. Avoid passing
+  in-memory dask graphs between stages.
+- **Outputs go to Zarr.** Every stage materializes its result to the temporary
+  Zarr store. Only outputs tagged for archiving are copied to the final HDF5
+  archive, and that copy happens after the pipeline computation succeeds.
+- **No complex fused graphs.** Do not combine multiple analysis steps into one
+  distributed dask graph across stage boundaries. Simplicity and debuggability
+  take priority over premature optimization.
+- **New pipelines are sibling modules.** Add new analysis pipelines as new
+  modules under `src/apantias/pipelines/`, following the same step-isolated
+  pattern.
 
 <a id="sandbox"></a>
 ### Sandbox

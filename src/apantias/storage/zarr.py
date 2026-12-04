@@ -159,6 +159,116 @@ def print_store_info(zarr_path: str) -> None:
     print("\n".join(lines))
 
 
+def _read_and_transform(
+    h5_path: Path,
+    dataset_name: str,
+    batch_start_idx: int,
+    batch_end_idx: int,
+    frame_indices: list[int],
+    nreps_indices: list[int],
+    raw_sign_flip: bool,
+) -> npt.NDArray[Any]:
+    """Read a batch from HDF5 and apply the configured sign flip."""
+    batch = _read_h5_batch(h5_path, dataset_name, batch_start_idx, batch_end_idx, frame_indices, nreps_indices)
+    if raw_sign_flip:
+        # Cast to int32 first, then negate to avoid uint16->int16 overflow.
+        return batch.astype(np.int32) * -1
+    return batch
+
+
+def h5_to_dask(
+    h5_path: str | Path,
+    frame: FrameSettings,
+    analysis: AnalysisSettings,
+    dataset_name: str | None = None,
+) -> da.Array:
+    """Build a lazy Dask array for the selected frames of an HDF5 dataset.
+
+    This is the in-memory half of :func:`h5_to_zarr`: it resolves the requested
+    frame/nreps ranges, applies the configured sign flip and returns a Dask array
+    whose blocks mirror the frame-chunking strategy. Callers materialise it
+    themselves (the standard pipeline writes it with ``da.to_zarr``), which keeps
+    the HDF5 -> Zarr conversion a declarative pipeline stage rather than a
+    side-effecting helper.
+
+    Returns
+    -------
+    da.Array
+        Array of shape ``(n_output_frames, rows, eval_nreps, cols)`` with dtype
+        ``float32`` when ``analysis.raw_sign_flip`` is set, otherwise ``uint16``.
+    """
+    h5_path = Path(h5_path)
+
+    # Read the layout metadata and resolve the source dataset.
+    with h5py.File(h5_path, "r") as f:
+        if dataset_name is None:
+            dataset_name = _find_h5_dataset(f)
+        # h5py has no type stubs; cast to Dataset so shape/dtype are treated as known.
+        ds = cast(h5py.Dataset, f[dataset_name])
+        shape: tuple[int, ...] = ds.shape  # type: ignore[attr-defined]
+        raw_nreps: int = shape[2]
+        n_frames: int = shape[0]
+        if shape[1] != frame.rows or shape[3] != frame.cols:
+            raise ValueError(
+                f"Unexpected frame layout {shape} in {h5_path}:{dataset_name}; "
+                f"expected (n_frames, {frame.rows}, nreps, {frame.cols})"
+            )
+
+    # Resolve ranges from analysis settings.
+    nreps_indices = _resolve_range_indices(analysis.nreps_range, raw_nreps)
+    eval_nreps = len(nreps_indices)
+    chunk_size = _frame_chunk_size(eval_nreps, frame.rows, frame.cols, frame.target_chunk_bytes)
+    frame_indices = _resolve_range_indices(analysis.frames_range, n_frames)
+    n_output_frames = len(frame_indices)
+
+    raw_sign_flip = analysis.raw_sign_flip
+    storage_dtype: np.dtype[Any] = np.dtype("float32") if raw_sign_flip else np.dtype("uint16")
+    _logger.info(
+        "h5_to_dask: raw_sign_flip=%s, output shape %s, chunk_size=%d frames.",
+        raw_sign_flip,
+        (n_output_frames, frame.rows, eval_nreps, frame.cols),
+        chunk_size,
+    )
+
+    n_batches = (n_output_frames + chunk_size - 1) // chunk_size
+    _logger.info(
+        "Building Dask array of %d frames (%d nreps) in %d chunks (chunk_size=%d frames)...",
+        n_output_frames,
+        eval_nreps,
+        n_batches,
+        chunk_size,
+    )
+
+    blocks: list[da.Array] = []
+    for batch_start in range(0, n_output_frames, chunk_size):
+        batch_end = min(batch_start + chunk_size, n_output_frames)
+
+        # Translate output-frame offsets to actual HDF5 frame indices.
+        h5_start = frame_indices[batch_start]
+        h5_end = frame_indices[batch_end] if batch_end < n_output_frames else frame_indices[-1] + 1
+
+        block = da.from_delayed(  # type: ignore[reportUnknownMemberType]
+            delayed(_read_and_transform)(  # type: ignore[reportUnknownArgumentType]
+                h5_path,
+                dataset_name,
+                h5_start,
+                h5_end,
+                frame_indices=frame_indices,
+                nreps_indices=nreps_indices,
+                raw_sign_flip=raw_sign_flip,
+            ),
+            shape=(batch_end - batch_start, frame.rows, eval_nreps, frame.cols),
+            dtype=storage_dtype,
+        )
+        blocks.append(block)
+        block_num = len(blocks)
+        if block_num % 25 == 0 or block_num == n_batches:
+            _logger.info("Created %d/%d dask blocks (graph construction only).", block_num, n_batches)
+
+    data: da.Array = da.concatenate(blocks, axis=0)  # type: ignore[reportUnknownMemberType]
+    return data
+
+
 def h5_to_zarr(
     h5_path: str | Path,
     zarr_path: str | Path,
@@ -182,72 +292,13 @@ def h5_to_zarr(
 
     store_path, group_path, output_dataset_name = _parse_zarr_path(zarr_path)
 
-    # Read the layout metadata and resolve the source dataset.
-    with h5py.File(h5_path, "r") as f:
-        if dataset_name is None:
-            dataset_name = _find_h5_dataset(f)
-        # h5py has no type stubs; cast to Dataset so shape/dtype are treated as known.
-        ds = cast(h5py.Dataset, f[dataset_name])
-        shape: tuple[int, ...] = ds.shape  # type: ignore[attr-defined]
-        raw_nreps: int = shape[2]
-        n_frames: int = shape[0]
-        if shape[1] != frame.rows or shape[3] != frame.cols:
-            raise ValueError(
-                f"Unexpected frame layout {shape} in {h5_path}:{dataset_name}; "
-                f"expected (n_frames, {frame.rows}, nreps, {frame.cols})"
-            )
+    data = h5_to_dask(h5_path, frame, analysis, dataset_name)
 
-    # Resolve nreps slice from analysis settings
-    nreps_indices = _resolve_range_indices(analysis.nreps_range, raw_nreps)
-    eval_nreps = len(nreps_indices)
-
-    chunk_size = _frame_chunk_size(eval_nreps, frame.rows, frame.cols, frame.target_chunk_bytes)
-
-    # Resolve frame indices from analysis settings
-    frame_indices = _resolve_range_indices(analysis.frames_range, n_frames)
-    n_output_frames = len(frame_indices)
-
-    array_shape = (n_output_frames, frame.rows, eval_nreps, frame.cols)
-    chunk_shape = (chunk_size, frame.rows, eval_nreps, frame.cols)
+    n_output_frames = int(data.shape[0])
+    eval_nreps = int(data.shape[2])
+    chunk_size = int(data.chunks[0][0])
+    chunk_shape = tuple(int(c[0]) for c in data.chunks)
     inner_chunk_shape = (chunk_size, 1, eval_nreps, frame.cols)
-
-    # Determine storage dtype based on raw_sign_flip
-    raw_sign_flip = analysis.raw_sign_flip
-    _logger.info("h5_to_zarr: raw_sign_flip=%s", raw_sign_flip)
-
-    # Store dtype info for logging later
-    storage_dtype: np.dtype[Any]
-    storage_dtype_name: str
-
-    if raw_sign_flip:
-        # When sign flip is active, store as float32.
-        # Float32 is chosen because:
-        # 1. It handles all uint16 values (0-65535) without overflow when negated
-        # 2. Simple and predictable behavior
-        # 3. Good compression with Blosc/bitshuffle
-        storage_dtype = np.dtype("float32")
-        storage_dtype_name = "float32"
-        _logger.info(
-            "h5_to_zarr: using float32 storage for sign-flipped data. "
-            "Values will be cast from uint16 -> int32 -> negate -> float32."
-        )
-    else:
-        # Original behavior: uint16, no sign flip
-        storage_dtype = np.dtype("uint16")
-        storage_dtype_name = "uint16"
-        bytes_per_frame = frame.rows * eval_nreps * frame.cols * 2
-        total_output_mb = np.prod(array_shape, dtype=np.int64) * 2 / 1e6
-
-        _logger.info(
-            "h5_to_zarr: input shape %s, output shape %s, chunk shape %s, bytes per frame %d, "
-            "total output %.2f MB, storage dtype=%s (no sign flip).",
-            shape,
-            array_shape,
-            chunk_shape,
-            bytes_per_frame,
-            total_output_mb,
-            storage_dtype_name,
-        )
 
     full_array_path = (
         f"{store_path}/{group_path}/{output_dataset_name}" if group_path else f"{store_path}/{output_dataset_name}"
@@ -256,111 +307,41 @@ def h5_to_zarr(
     target = zarr.open_array(
         full_array_path,
         mode="w",
-        shape=array_shape,
+        shape=data.shape,
         chunks=chunk_shape,
-        dtype=storage_dtype,
+        dtype=data.dtype,
         zarr_format=3,
         codecs=_sharded_frame_codecs(inner_chunk_shape),
     )
 
     n_batches = (n_output_frames + chunk_size - 1) // chunk_size
-    _logger.info(
-        "Building Dask array of %d frames (%d nreps) in %d chunks (chunk_size=%d frames)...",
-        n_output_frames,
-        eval_nreps,
-        n_batches,
-        chunk_size,
-    )
 
-    blocks: list[da.Array] = []
-    for batch_start in range(0, n_output_frames, chunk_size):
-        batch_end = min(batch_start + chunk_size, n_output_frames)
-
-        # Translate output-frame offsets to actual HDF5 frame indices
-        h5_start = frame_indices[batch_start]
-        h5_end = frame_indices[batch_end] if batch_end < n_output_frames else frame_indices[-1] + 1
-
-        # Create a delayed function that reads and optionally negates the data
-        def _read_and_transform(
-            h5_path: Path,
-            dataset_name: str,
-            batch_start_idx: int,
-            batch_end_idx: int,
-            frame_indices: list[int],
-            nreps_indices: list[int],
-            raw_sign_flip: bool,
-        ) -> npt.NDArray[Any]:
-            """Read batch from HDF5 and apply sign flip if configured."""
-            batch = _read_h5_batch(h5_path, dataset_name, batch_start_idx, batch_end_idx, frame_indices, nreps_indices)
-
-            if raw_sign_flip:
-                # Cast to int32 first, then negate to avoid uint16->int16 overflow
-                return batch.astype(np.int32) * -1
-            else:
-                return batch
-
-        block = da.from_delayed(  # type: ignore[reportUnknownMemberType]
-            delayed(_read_and_transform)(  # type: ignore[reportUnknownArgumentType]
-                h5_path,
-                dataset_name,
-                h5_start,
-                h5_end,
-                frame_indices=frame_indices,
-                nreps_indices=nreps_indices,
-                raw_sign_flip=raw_sign_flip,
-            ),
-            shape=(batch_end - batch_start, frame.rows, eval_nreps, frame.cols),
-            dtype=storage_dtype,
-        )
-        blocks.append(block)
-        block_num = len(blocks)
-        if block_num % 25 == 0 or block_num == n_batches:
-            _logger.info("Created %d/%d dask blocks (graph construction only).", block_num, n_batches)
-
-    _logger.info("Finished creating blocks; about to concatenate.")
-    data: da.Array = da.concatenate(blocks, axis=0)  # type: ignore[reportUnknownMemberType]
-    _logger.info(
-        "Ready to da.store: %d blocks, shape=%s, chunks=%s, nbytes=%.2f MB.",
-        len(blocks),
-        data.shape,
-        data.chunksize,  # type: ignore[attr-defined]
-        data.nbytes / 1e6,  # type: ignore[attr-defined]
-    )
-
-    if store_batch_size is None or len(blocks) <= store_batch_size:
+    if store_batch_size is None or n_batches <= store_batch_size:
         da.store(data, target, lock=False)  # type: ignore[reportUnknownMemberType]
     else:
-        _logger.info(
-            "Storing in batches of %d blocks (%d batches total).",
-            store_batch_size,
-            (len(blocks) + store_batch_size - 1) // store_batch_size,
-        )
-        n_full_batches = len(blocks) // store_batch_size
-        for batch_idx in range(n_full_batches + (1 if len(blocks) % store_batch_size else 0)):
-            batch_start = batch_idx * store_batch_size
-            batch_end = min(batch_start + store_batch_size, len(blocks))
-            batch_blocks = blocks[batch_start:batch_end]
-            batch_data: da.Array = da.concatenate(batch_blocks, axis=0)  # type: ignore[reportUnknownMemberType]
-
-            out_start = batch_start * chunk_size
-            out_end = min(out_start + len(batch_blocks) * chunk_size, n_output_frames)
+        n_store_batches = (n_batches + store_batch_size - 1) // store_batch_size
+        _logger.info("Storing in batches of %d blocks (%d batches total).", store_batch_size, n_store_batches)
+        for batch_idx in range(n_store_batches):
+            block_start = batch_idx * store_batch_size
+            block_end = min(block_start + store_batch_size, n_batches)
+            out_start = block_start * chunk_size
+            out_end = min(out_start + (block_end - block_start) * chunk_size, n_output_frames)
             region = (slice(out_start, out_end), slice(None), slice(None), slice(None))
-
             _logger.info(
                 "Storing batch %d/%d: blocks %d-%d -> output frames %d-%d.",
                 batch_idx + 1,
-                (len(blocks) + store_batch_size - 1) // store_batch_size,
-                batch_start,
-                batch_end - 1,
+                n_store_batches,
+                block_start,
+                block_end - 1,
                 out_start,
                 out_end,
             )
-            da.store(
-                batch_data,
+            da.store(  # type: ignore[reportUnknownMemberType]
+                data[out_start:out_end],
                 target,
                 lock=False,
                 regions=[region],
-            )  # type: ignore[reportUnknownMemberType]
+            )
 
-    _logger.info("Successfully wrote %d frames to %s with dtype=%s", n_output_frames, zarr_path, storage_dtype_name)
+    _logger.info("Successfully wrote %d frames to %s", n_output_frames, zarr_path)
     return zarr_path
