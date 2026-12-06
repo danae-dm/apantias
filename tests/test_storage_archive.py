@@ -58,3 +58,29 @@ def test_write_analysis_outputs_to_h5(tmp_path: Path) -> None:
         assert tuple(ds.chunks) == (4, 3, 2, 5)
         np.testing.assert_array_equal(np.asarray(ds[:]), data)
         assert "settings" in f  # self-documenting archive
+
+
+def test_write_analysis_outputs_copies_stage_attrs(tmp_path: Path) -> None:
+    """Extra stage attrs (e.g. fit parameter labels) land on the HDF5 dataset."""
+    analysis = AnalysisSettings(zarr_temp=tmp_path / "temp.zarr")
+    pipeline = Pipeline(analysis)
+    data = np.zeros((2, 2, 3), dtype="float64")
+    arr = da.from_array(data, chunks=data.shape)  # type: ignore[reportArgumentType]
+    pipeline.declare(
+        "pixel_fit",
+        arr,
+        "Per-pixel fit",
+        tags=[ARCHIVE],
+        attrs={"param_names": ["w1", "w2", "sigma"], "source_stage": "signals"},
+    )
+    zarr.open_array(
+        str(pipeline.path("pixel_fit")), mode="w", shape=data.shape, chunks=data.shape, dtype="float64", zarr_format=3
+    )[:] = data
+
+    h5_path = tmp_path / "archive.h5"
+    write_analysis_outputs_to_h5(pipeline, h5_path, config=AppSettings(analysis=analysis))
+
+    with h5py.File(h5_path, "r") as f:
+        ds: Any = f["pixel_fit"]
+        assert [str(x) for x in ds.attrs["param_names"]] == ["w1", "w2", "sigma"]
+        assert ds.attrs["source_stage"] == "signals"

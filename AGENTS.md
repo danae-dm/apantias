@@ -97,6 +97,37 @@ type-only dependencies (as done in `pipelines/standard.py`).
   back to Zarr. Do not build complex cross-stage dask computation graphs;
   downstream stages reload upstream outputs with `da.from_zarr` rather than
   reusing an in-memory graph. Optimize only after profiling proves a bottleneck.
+- **Analysis stages are unconditional; do not add per-step `*_enabled` flags.**
+  If a computation belongs to the standard analysis it is always a stage. A fit
+  is therefore a normal stage like `median` or `slopes`.
+- **A fit consumes the averaged `signals` array,** `(n_frames, n_rows, n_cols)`
+  (the repetition axis is collapsed first), and emits one stacked array with a
+  trailing parameter axis, e.g. `(n_rows, n_cols, n_params)`.
+- **Every fit owns a `ParamSpec`** (`apantias.fitting.params.ParamSpec`), declared
+  next to the fit function. The spec is the single source of truth for the
+  parameter *order and labels*: pass `n_params=spec.n_params` to
+  `apply_pixelwise` and attach `attrs=spec.to_attrs()` to the stage. Never
+  hard-code parameter names or ordering in more than one place. Add new
+  algorithms as new `(fn, ParamSpec)` pairs, not by editing existing ones.
+- **Labeled outputs are self-describing.** Stage `attrs` are written to both the
+  Zarr array and the archived HDF5 dataset, so a fit's `param_names`,
+  `param_units` and `param_descriptions` are readable from either store alone.
+- **Size per-pixel batches from the worker count, not a setting.** Use
+  `tiles_for_workers(len(client.scheduler_info()["workers"]))` (~4 tiles per
+  worker) as `apply_pixelwise(..., n_tiles=...)`. The fit reads its own tile from
+  Zarr on each worker; do not add a separate rechunk stage to feed it.
+- **A fit must never raise on a bad pixel; return NaN parameters for pixels it
+  cannot fit.** Keep failures observable rather than silent — expose a per-pixel
+  status (e.g. a `converged` parameter in the `ParamSpec`) and/or an aggregate
+  failure count, so downstream code and users can mask or report them.
+- **Pipeline stages after common-mode correction must tolerate NaNs.** Slope
+  outlier masking can introduce `NaN` values in `signals_corr` for ignored
+  pixels. All downstream stages (`signals`, `pixel_fit`, etc.) must propagate
+  NaNs safely and must not raise.
+- **HDF5 archive metadata must be web-viewer compatible.** Attributes written to
+  the final HDF5 archive (e.g. from a `ParamSpec`) should use types that standard
+  h5 web viewers can render: flat lists/arrays of strings or scalars. Avoid
+  nested containers, tuples, custom objects, and `None` values.
 
 ## Commands
 
@@ -177,6 +208,9 @@ they appear in your tool list:
 - This file is the source of truth for project conventions. The agent may
   propose improvements whenever necessary for correctness, reliability, or
   changing project/tooling needs.
+- **After a change that establishes or alters a project-wide practice, revisit
+  the [Conventions](#conventions) section and propose an update** (subject to the
+  approval rule above), so this file does not drift from the code.
 - **Before modifying this file, the agent must ask the user for explicit
   approval** using the session's `ask_user` tool.
 - The agent must not edit this file until approval is received.
@@ -220,9 +254,11 @@ edits this file or applies them to the project:
 
 - The `terminal` tool is sandboxed. Network is off by default; `uv sync`/
   `uv lock` need outbound access to `pypi.org` and `files.pythonhosted.org`
-  (request via `allow_hosts`).
+  (request via `allow_hosts`). If running anything you cant run in the sandbox is
+  necessary, provide a explanation why and ask the user to run it manually.
 - Writes are limited to the project and `/tmp`; `.git` is read-only. Git commits,
-  branches, or tags require `unsandboxed: true`.
+  branches, or tags require `unsandboxed: true`. This is intended, dont run any git
+  commands that modify things.
 
 ### Project-specific rules
 
@@ -233,6 +269,12 @@ edits this file or applies them to the project:
   present in the YAML — `load_config` raises `ValueError` listing missing fields
   rather than silently using defaults. When adding a setting, add it to the model
   *and* to any test fixture YAML that asserts completeness.
+- **Settings schema backward compatibility is not required.** When the settings
+  model changes, existing user `settings.yaml` files may become invalid. The
+  canonical way to obtain a valid config is
+  `apantias.settings.load_config(None)`, which generates an up-to-date
+  `default.yaml`. Users should regenerate their config from the default rather
+  than expecting old files to keep working.
 - **Version comes from installed package metadata** (`importlib.metadata`), so
   the project must be installed (`uv sync`, i.e. `tool.uv.package = true`);
   otherwise `__version__` falls back to `0.0.0+unknown`.

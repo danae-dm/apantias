@@ -183,6 +183,10 @@ def write_analysis_outputs_to_h5(
                 compression=compression,
             )
             ds.attrs["description"] = stage.description
+            # Carry any extra stage metadata (e.g. ``param_names`` from a fit's
+            # ParamSpec) onto the dataset so the archive documents itself.
+            for key, value in stage.attrs.items():
+                ds.attrs[key] = value
 
             for batch_start in range(0, arr.shape[0], chunks[0]):
                 batch_end = min(batch_start + chunks[0], arr.shape[0])

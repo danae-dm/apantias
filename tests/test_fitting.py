@@ -65,16 +65,17 @@ def test_fit_three_gaussian_mixture_rejects_too_few_finite_values() -> None:
 
 
 def test_fit_to_pixel_params_returns_flat_array() -> None:
-    """fit_to_pixel_params returns the 7 expected parameters."""
+    """fit_to_pixel_params returns the 8 expected parameters."""
     data = _make_three_gaussian_data()
 
     params = fit_to_pixel_params(data)
 
-    assert params.shape == (7,)
+    assert params.shape == (8,)
     assert params.dtype == np.float64
     assert np.all(np.isfinite(params))
-    # Order: [w1, w2, w3, mu1, mu2, mu3, sigma]
+    # Order: [w1, w2, w3, mu1, mu2, mu3, sigma, converged]
     assert params[0] + params[1] + params[2] == pytest.approx(1.0, abs=0.05)
+    assert params[-1] == 1.0  # converged
 
 
 def test_fit_to_pixel_params_ignores_nan_values() -> None:
@@ -84,28 +85,31 @@ def test_fit_to_pixel_params_ignores_nan_values() -> None:
 
     params = fit_to_pixel_params(data)
 
-    assert params.shape == (7,)
+    assert params.shape == (8,)
     assert np.all(np.isfinite(params))
+    assert params[-1] == 1.0
 
 
 def test_fit_to_pixel_params_returns_nan_for_all_nan_input() -> None:
-    """All-NaN input returns NaN parameters instead of raising."""
+    """All-NaN input returns NaN parameters (and converged=0) instead of raising."""
     data = np.full(100, np.nan, dtype=np.float64)
 
     params = fit_to_pixel_params(data)
 
-    assert params.shape == (7,)
-    assert np.all(np.isnan(params))
+    assert params.shape == (8,)
+    assert np.all(np.isnan(params[:-1]))
+    assert params[-1] == 0.0
 
 
 def test_fit_to_pixel_params_returns_nan_for_insufficient_data() -> None:
-    """Too few finite values returns NaN parameters instead of raising."""
+    """Too few finite values returns NaN parameters (and converged=0) instead of raising."""
     data = np.array([1.0, 2.0, np.nan, np.nan], dtype=np.float64)
 
     params = fit_to_pixel_params(data)
 
-    assert params.shape == (7,)
-    assert np.all(np.isnan(params))
+    assert params.shape == (8,)
+    assert np.all(np.isnan(params[:-1]))
+    assert params[-1] == 0.0
 
 
 def test_log_likelihood_returns_inf_for_invalid_params() -> None:

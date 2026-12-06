@@ -14,6 +14,26 @@ from numpy.typing import NDArray
 from scipy.optimize import minimize
 from scipy.stats import norm
 
+from .params import ParamSpec
+
+#: Labels for the flat parameter vector returned by :func:`fit_to_pixel_params`.
+#: The order MUST match the trailing axis of that function's output:
+#: ``[w1, w2, w3, mu1, mu2, mu3, sigma]``. ``ParamSpec`` is the single source of
+#: truth for the on-disk parameter labels.
+GMM_PARAM_SPEC = ParamSpec(
+    names=("w1", "w2", "w3", "mu1", "mu2", "mu3", "sigma", "converged"),
+    descriptions=(
+        "weight of the noise Gaussian",
+        "weight of the first signal Gaussian",
+        "weight of the second signal Gaussian",
+        "mean of the noise Gaussian",
+        "mean of the first signal Gaussian",
+        "mean of the second signal Gaussian",
+        "common standard deviation of all three Gaussians",
+        "1.0 when the optimiser converged, 0.0 for a failed fit (other parameters are then NaN)",
+    ),
+)
+
 
 class FitResult(dict[str, object]):
     """Results from fitting a 3-Gaussian mixture model.
@@ -297,13 +317,18 @@ def fit_to_pixel_params(data: NDArray[np.float64]) -> NDArray[np.float64]:
     Returns
     -------
     np.ndarray
-        Fitted parameters of shape (7,):
-        [w1, w2, w3, mu1, mu2, mu3, sigma]
+        Fitted parameters of shape (8,):
+        [w1, w2, w3, mu1, mu2, mu3, sigma, converged]
+        ``converged`` is 1.0 on success and 0.0 for a failed fit, in which case
+        the remaining parameters are NaN.
     """
+    failed = np.full(GMM_PARAM_SPEC.n_params, np.nan, dtype=np.float64)
+    failed[-1] = 0.0  # converged = 0
+
     try:
         result = fit_three_gaussian_mixture(data)
     except Exception:
-        return np.full(7, np.nan, dtype=np.float64)
+        return failed
 
     # Type: ignore because result is a dict with object values
     params = get_fitted_parameters(result["params"])  # type: ignore[call-arg]
@@ -319,12 +344,13 @@ def fit_to_pixel_params(data: NDArray[np.float64]) -> NDArray[np.float64]:
         ],
         dtype=np.float64,
     )
-    if not np.all(np.isfinite(fitted)):
-        return np.full(7, np.nan, dtype=np.float64)
-    return fitted
+    if not bool(result["success"]) or not np.all(np.isfinite(fitted)):
+        return failed
+    return np.append(fitted, 1.0)
 
 
 __all__: list[str] = [
+    "GMM_PARAM_SPEC",
     "log_likelihood",
     "fit_three_gaussian_mixture",
     "get_fitted_parameters",

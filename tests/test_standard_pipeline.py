@@ -11,12 +11,15 @@ from pathlib import Path
 import dask.array as da
 import h5py  # pyright: ignore[reportMissingTypeStubs]
 import numpy as np
+import numpy.typing as npt
 import pytest
 import zarr
 from distributed import Client
 
+from apantias.fitting import GMM_PARAM_SPEC, fit_to_pixel_params
 from apantias.pipelines import StandardPipeline
 from apantias.pipelines.standard import PipelineStage
+from apantias.processing import apply_pixelwise, stats
 from apantias.settings import AnalysisSettings, AppSettings, FrameSettings
 
 # Asymmetric geometry: all dimensions distinct.
@@ -46,6 +49,13 @@ def _stage(name: str, inputs: list[str], output_name: str | None = None) -> Pipe
         compute_fn=lambda _inputs: da.zeros((1,), chunks=(1,)),
         description=name,
     )
+
+
+def _make_mixture_pixel(n_frames: int, rng: np.random.Generator) -> npt.NDArray[np.float64]:
+    """Return a 3-Gaussian mixture time series suitable for a single pixel."""
+    components: npt.NDArray[np.int64] = rng.choice(3, size=n_frames, p=[0.3, 0.3, 0.4])
+    locs = np.array([-2.0, 0.0, 2.0])
+    return rng.normal(locs[components], 0.5).astype(np.float64)
 
 
 def test_load_offset_without_ext_offset(tmp_path: Path) -> None:
@@ -104,8 +114,32 @@ def test_declare_stages_names_and_archive_flags(tmp_path: Path) -> None:
         "slopes",
         "signals_slope_corr",
         "signals",
+        "pixel_fit",
     ]
-    assert {s.name for s in stages if s.is_archived} == {"median", "slopes", "signals_slope_corr", "signals"}
+    assert {s.name for s in stages if s.is_archived} == {
+        "median",
+        "slopes",
+        "signals_slope_corr",
+        "signals",
+        "pixel_fit",
+    }
+
+
+def test_declare_stages_pixel_fit_consumes_signals(tmp_path: Path) -> None:
+    """The single fit stage reads the averaged signals directly."""
+    by_name = {s.name: s for s in StandardPipeline(_config(tmp_path))._declare_stages()}
+    assert by_name["pixel_fit"].inputs == ["signals"]
+    assert by_name["pixel_fit"].is_archived is True
+    assert by_name["pixel_fit"].attrs["param_names"] == [
+        "w1",
+        "w2",
+        "w3",
+        "mu1",
+        "mu2",
+        "mu3",
+        "sigma",
+        "converged",
+    ]
 
 
 def test_declare_stages_declares_raw_dependencies(tmp_path: Path) -> None:
@@ -215,8 +249,16 @@ def test_to_pipeline_registry(tmp_path: Path) -> None:
 
     registry = pipeline._to_pipeline_registry(stages)
 
-    assert {s.name for s in registry.archived()} == {"median", "slopes", "signals_slope_corr", "signals"}
+    assert {s.name for s in registry.archived()} == {
+        "median",
+        "slopes",
+        "signals_slope_corr",
+        "signals",
+        "pixel_fit",
+    }
     assert registry.stage("median").description == "Pixel-wise median across frames"
+    # The fit stage carries its parameter labels through to the registry.
+    assert registry.stage("pixel_fit").attrs["param_names"][0] == "w1"
 
 
 def test_summary_lists_stages_inputs_and_archive(tmp_path: Path) -> None:
@@ -227,6 +269,146 @@ def test_summary_lists_stages_inputs_and_archive(tmp_path: Path) -> None:
     assert "raw_pixelwise" in median_line
     assert "-> archive" in median_line
 
-    raw_line = next(line for line in lines if "<-" in line and line.split("<-")[0].strip() == "raw_framewise")
+    raw_line = next(line for line in lines if "<-" in line and line.split("<")[0].strip() == "raw_framewise")
     assert "(source)" in raw_line
     assert "[no archive]" in raw_line
+
+
+def test_pixel_fit_attrs_round_trip_to_archive(tmp_path: Path, client: Client) -> None:
+    """A full pipeline run writes pixel_fit ParamSpec attrs to Zarr and the HDF5 archive."""
+    n_fit_frames = 50
+    config = AppSettings(
+        frame=FrameSettings(n_frames=n_fit_frames, n_rows=N_ROWS, n_reps=N_REPS, n_cols=N_COLS),
+        analysis=AnalysisSettings(
+            h5_file=tmp_path / "data.h5",
+            zarr_temp=tmp_path / "temp.zarr",
+            h5_archive=tmp_path / "archive.h5",
+            keep_zarr_temp=True,
+        ),
+    )
+    pipeline = StandardPipeline(config, client=client)
+
+    # 3-Gaussian mixture raw data so the per-pixel fit can converge.
+    rng = np.random.default_rng(42)
+    components: npt.NDArray[np.int64] = rng.choice(3, size=(n_fit_frames, N_ROWS, N_REPS, N_COLS), p=[0.3, 0.3, 0.4])
+    locs = np.array([-2.0, 0.0, 2.0])
+    raw: npt.NDArray[np.float64] = rng.normal(locs[components], 0.5).astype(np.float64)
+    with h5py.File(config.analysis.h5_file, "w") as f:
+        f.create_dataset("data", data=raw)
+
+    archived = pipeline.run()
+    assert "pixel_fit" in archived
+
+    # HDF5 archive carries the labels.
+    with h5py.File(config.analysis.h5_archive, "r") as f:
+        ds = f["pixel_fit"]
+        assert [str(x) for x in ds.attrs["param_names"]] == [  # type: ignore[reportGeneralTypeIssues]
+            "w1",
+            "w2",
+            "w3",
+            "mu1",
+            "mu2",
+            "mu3",
+            "sigma",
+            "converged",
+        ]
+        assert "param_descriptions" in ds.attrs
+
+    # Temp Zarr also carries the labels before cleanup.
+    z = zarr.open_array(str(pipeline.paths.temp_root / "pixel_fit"), mode="r")
+    assert list(z.attrs["param_names"]) == [  # type: ignore[reportArgumentType]
+        "w1",
+        "w2",
+        "w3",
+        "mu1",
+        "mu2",
+        "mu3",
+        "sigma",
+        "converged",
+    ]
+
+
+def test_pipeline_handles_nans_after_slope_masking(tmp_path: Path, client: Client) -> None:
+    """NaNs introduced by slope outlier masking must propagate through signals and pixel_fit."""
+    n_frames = 50
+    config = AppSettings(
+        frame=FrameSettings(n_frames=n_frames, n_rows=N_ROWS, n_reps=N_REPS, n_cols=N_COLS),
+        analysis=AnalysisSettings(zarr_temp=tmp_path / "temp.zarr"),
+    )
+    pipeline = StandardPipeline(config)
+
+    shape = (n_frames, N_ROWS, N_REPS, N_COLS)
+    rng = np.random.default_rng(42)
+    signals_corr_data: npt.NDArray[np.float64] = np.zeros(shape, dtype=np.float64)
+
+    # Good pixels: 3-Gaussian mixture, identical across reps -> slope ~0.
+    for row in range(N_ROWS):
+        for col in range(N_COLS):
+            if row == 0 and col == 0:
+                continue
+            pixel = _make_mixture_pixel(n_frames, rng)
+            signals_corr_data[:, row, :, col] = pixel[:, None]
+
+    # Outlier pixel (0, 0): huge slope between reps -> masked with NaN.
+    signals_corr_data[:, 0, 0, 0] = _make_mixture_pixel(n_frames, rng)
+    signals_corr_data[:, 0, 1, 0] = signals_corr_data[:, 0, 0, 0] + 100.0
+
+    signals_corr = PipelineStage(
+        name="signals_corr",
+        output_name="signals_corr",
+        inputs=[],
+        compute_fn=lambda _inputs: da.from_array(
+            signals_corr_data,
+            chunks=signals_corr_data.shape,  # type: ignore[reportArgumentType]
+        ),
+        description="signals_corr",
+    )
+    slopes_stage = PipelineStage(
+        name="slopes",
+        output_name="slopes",
+        inputs=["signals_corr"],
+        compute_fn=lambda inputs: stats.compute_slopes(inputs["signals_corr"]),
+        description="slopes",
+    )
+    signals_slope_corr = PipelineStage(
+        name="signals_slope_corr",
+        output_name="signals_slope_corr",
+        inputs=["signals_corr", "slopes"],
+        compute_fn=lambda inputs: stats.mask_bad_slopes(
+            inputs["slopes"],
+            inputs["signals_corr"],
+            slope_threshold=3.0,
+        ),
+        description="signals_slope_corr",
+    )
+    signals_stage = PipelineStage(
+        name="signals",
+        output_name="signals",
+        inputs=["signals_slope_corr"],
+        compute_fn=lambda inputs: stats.compute_signals_mean(inputs["signals_slope_corr"]),
+        description="signals",
+    )
+    pixel_fit_stage = PipelineStage(
+        name="pixel_fit",
+        output_name="pixel_fit",
+        inputs=["signals"],
+        compute_fn=lambda inputs: apply_pixelwise(
+            inputs["signals"],
+            fit_to_pixel_params,
+            n_params=GMM_PARAM_SPEC.n_params,
+            n_tiles=1,
+        ),
+        description="pixel_fit",
+    )
+
+    pipeline._execute_pipeline(
+        [signals_corr, slopes_stage, signals_slope_corr, signals_stage, pixel_fit_stage],
+        client,
+    )
+
+    signals_result = np.asarray(da.from_zarr(pipeline.paths.temp_root / "signals").compute())
+    assert np.all(np.isnan(signals_result[:, 0, 0]))
+
+    pixel_fit_result = np.asarray(da.from_zarr(pipeline.paths.temp_root / "pixel_fit").compute())
+    assert pixel_fit_result[0, 0, -1] == 0.0
+    assert np.all(np.isnan(pixel_fit_result[0, 0, :-1]))

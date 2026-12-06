@@ -29,6 +29,8 @@ class Stage:
     array: da.Array
     path: Path
     is_archived: bool = False
+    attrs: dict[str, Any] = field(default_factory=dict[str, Any])
+    """Extra dataset metadata (e.g. ``param_names``) written to both Zarr and HDF5."""
 
 
 @dataclass
@@ -61,6 +63,7 @@ class Pipeline:
         *,
         is_archived: bool | None = None,
         tags: list[dict[str, Any]] | None = None,
+        attrs: dict[str, Any] | None = None,
     ) -> da.Array:
         """Register a new pipeline product and return its dask array unchanged.
 
@@ -82,6 +85,9 @@ class Pipeline:
         is_archived:
             If True, the stage is copied into the final HDF5 archive.  Defaults
             to False; use ``tags=[ARCHIVE]`` to opt in.
+        attrs:
+            Extra metadata copied onto the Zarr array and, for archived stages,
+            onto the HDF5 dataset (e.g. ``ParamSpec.to_attrs()``).
 
         Note: The ``is_branch_point`` parameter is no longer used and is kept
         for backward compatibility only. All stages are treated as leaf outputs
@@ -106,6 +112,7 @@ class Pipeline:
             array=array,
             path=self._resolve_path(name),
             is_archived=merged["is_archived"],
+            attrs=dict(attrs or {}),
         )
         self._stages[name] = stage
         return array

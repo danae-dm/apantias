@@ -23,8 +23,14 @@ def _divisors(n: int) -> list[int]:
     return sorted(divs)
 
 
-def _compute_tile_shape(spatial_shape: tuple[int, ...], n_tiles: int) -> tuple[int, ...]:
+def compute_tile_shape(spatial_shape: tuple[int, ...], n_tiles: int) -> tuple[int, ...]:
     """Return a tile shape that yields approximately ``n_tiles`` spatial tiles.
+
+    This is the tile shape :func:`apply_pixelwise` will use for the given
+    ``spatial_shape``/``n_tiles``. Callers that want to pre-chunk their input so
+    that :func:`apply_pixelwise` reads each tile from disk without any Dask
+    rechunk can compute the same shape here and rechunk to
+    ``(n_frames, *compute_tile_shape(spatial_shape, n_tiles))`` first.
 
     The returned tile shape divides ``spatial_shape`` exactly. The search prefers
     a total tile count close to ``n_tiles`` and, secondarily, tiles whose aspect
@@ -75,6 +81,32 @@ def _compute_tile_shape(spatial_shape: tuple[int, ...], n_tiles: int) -> tuple[i
     raise ValueError(f"apply_pixelwise supports 1D or 2D spatial shapes, got {spatial_shape}")
 
 
+def tiles_for_workers(n_workers: int, *, tasks_per_worker: int = 4) -> int:
+    """Return a spatial tile count giving roughly ``tasks_per_worker`` tasks per worker.
+
+    Use this to size the ``n_tiles`` argument of :func:`apply_pixelwise` from the
+    number of available Dask workers: aiming for a small multiple of the worker
+    count keeps every worker busy (good load balancing for uneven per-task cost)
+    without spawning an excessive number of tiny tasks. The requested count is
+    clamped by :func:`apply_pixelwise` to at most one tile per pixel.
+
+    Parameters
+    ----------
+    n_workers:
+        Number of Dask workers (execution slots) available.
+    tasks_per_worker:
+        Target number of tiles (tasks) per worker. Defaults to 4.
+
+    Returns
+    -------
+    int
+        Target tile count, always >= 1.
+    """
+    if tasks_per_worker < 1:
+        raise ValueError("tasks_per_worker must be >= 1")
+    return max(1, tasks_per_worker * max(1, n_workers))
+
+
 def apply_pixelwise(
     data: da.Array,
     func: Callable[[npt.NDArray[Any]], npt.NDArray[Any]],
@@ -114,7 +146,7 @@ def apply_pixelwise(
 
     n_frames = int(data.shape[0])
     spatial_shape = tuple(int(s) for s in data.shape[1:])
-    tile_shape = _compute_tile_shape(spatial_shape, n_tiles)
+    tile_shape = compute_tile_shape(spatial_shape, n_tiles)
 
     rechunked = data.rechunk((n_frames, *tile_shape))  # type: ignore[reportArgumentType]
 
@@ -136,4 +168,4 @@ def apply_pixelwise(
     )
 
 
-__all__: list[str] = ["apply_pixelwise"]
+__all__: list[str] = ["apply_pixelwise", "compute_tile_shape", "tiles_for_workers"]

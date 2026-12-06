@@ -27,14 +27,16 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import dask.array as da
 import numpy as np
+import zarr
 
-from apantias.processing import stats
+from apantias.fitting import GMM_PARAM_SPEC, fit_to_pixel_params
+from apantias.processing import apply_pixelwise, stats, tiles_for_workers
 from apantias.storage.outputs import ARCHIVE
 
 if TYPE_CHECKING:
@@ -81,6 +83,13 @@ class PipelineStage:
     is_archived: bool = False
     """If True, this output will be copied to the HDF5 archive."""
 
+    attrs: dict[str, Any] = field(default_factory=dict[str, Any])
+    """Extra dataset metadata written to both the Zarr array and the HDF5 archive.
+
+    Fits use this to attach a :class:`~apantias.fitting.ParamSpec`'s labels
+    (e.g. ``param_names``) so every output parameter is self-describing.
+    """
+
 
 class StandardPipeline:
     """Runs the standard analysis pipeline.
@@ -103,6 +112,8 @@ class StandardPipeline:
         self._provided_client: Client | None = client
         self._internal_client: Client | None = None
         self._internal_cluster: LocalCluster | None = None
+        # The client the pipeline is currently executing on (provided or internal).
+        self._active_client: Client | None = None
 
     def run(self) -> list[str]:
         """Run all pipeline stages and return list of archived stage names."""
@@ -119,6 +130,8 @@ class StandardPipeline:
             client: Client = self._internal_client  # type: ignore[assignment]
         else:
             client = self._provided_client
+
+        self._active_client = client
 
         try:
             stages = self._declare_stages()
@@ -173,7 +186,7 @@ class StandardPipeline:
         analysis = self.config.analysis
 
         # Order matters: dependencies must be declared before dependents.
-        return [
+        stages: list[PipelineStage] = [
             # Raw HDF5 -> frame-chunked Zarr (source stage).
             PipelineStage(
                 name="raw_framewise",
@@ -268,7 +281,38 @@ class StandardPipeline:
                 description="Mean across n_reps after slope outlier masking",
                 is_archived=True,
             ),
+            # Per-pixel fit of the averaged signal (reps are already collapsed).
+            PipelineStage(
+                name="pixel_fit",
+                output_name="pixel_fit",
+                inputs=["signals"],
+                compute_fn=lambda inputs: apply_pixelwise(
+                    inputs["signals"],
+                    fit_to_pixel_params,
+                    n_params=GMM_PARAM_SPEC.n_params,
+                    n_tiles=self._fit_n_tiles(),
+                ),
+                description="Per-pixel 3-Gaussian-mixture fit of the averaged signal",
+                is_archived=True,
+                attrs=GMM_PARAM_SPEC.to_attrs(),
+            ),
         ]
+
+        return stages
+
+    def _fit_n_tiles(self) -> int:
+        """Spatial tile count for the per-pixel fit: ~4 tasks per Dask worker.
+
+        Reads the worker count from the active client so the fit is split into
+        enough tiles to keep every worker busy without over-fragmenting the work.
+        Falls back to a single worker when no client is connected (e.g. when the
+        stages are declared for inspection without running).
+        """
+        n_workers = 1
+        if self._active_client is not None:
+            workers = cast("dict[str, Any]", self._active_client.scheduler_info()["workers"])
+            n_workers = len(workers)
+        return tiles_for_workers(n_workers)
 
     @staticmethod
     def _validate_stages(stages: list[PipelineStage]) -> None:
@@ -359,6 +403,11 @@ class StandardPipeline:
             elapsed = time.perf_counter() - t0
             _logger.info('Stage "%s" finished in %.2fs', stage.name, elapsed)
 
+            # Attach any extra metadata (e.g. fit parameter labels) so the temp
+            # Zarr store is self-describing before it is archived to HDF5.
+            if stage.attrs:
+                zarr.open_array(str(output_path), mode="r+").attrs.update(stage.attrs)  # type: ignore[reportUnknownMemberType]
+
             # Cache for downstream stages
             results[stage.output_name] = da.from_zarr(output_path)  # type: ignore[reportUnknownVariableType]
 
@@ -433,6 +482,7 @@ class StandardPipeline:
                 array=arr,
                 description=stage.description,
                 tags=[ARCHIVE] if stage.is_archived else [],
+                attrs=stage.attrs,
             )
         return p
 
