@@ -66,11 +66,12 @@ src/apantias/
   __init__.py      # public API surface; reads version from installed metadata
   settings.py      # Pydantic settings models + YAML load/validate/print
   runtime/         # cluster init, resource detection (SLURM/cgroup/psutil)
-  preflight/       # PreflightValidator (runs outside the pipeline)
+  preflight/       # PreflightValidator (standalone utility; also invoked
+                   # automatically by StandardPipeline.run())
   pipelines/       # Analysis pipelines (one module per pipeline).
                    # Each pipeline is a sequence of isolated stages:
                    # read inputs from Zarr, compute via Dask, write output to Zarr.
-  processing/      # axis, rechunk, reductions, stats
+  processing/      # axis, reductions, stats
   storage/         # hdf5, zarr, bin, outputs, paths
   fitting/         # gaussian_mixture
   inspect/         # h5 inspection
@@ -97,6 +98,12 @@ type-only dependencies (as done in `pipelines/standard.py`).
   back to Zarr. Do not build complex cross-stage dask computation graphs;
   downstream stages reload upstream outputs with `da.from_zarr` rather than
   reusing an in-memory graph. Optimize only after profiling proves a bottleneck.
+- **Stage compute functions are pure ``(inputs, ctx)`` callables.** All runtime
+  information (validated settings, active Dask client) flows explicitly through
+  the `StageContext` (see `pipelines/standard.py`); stages never close over the
+  pipeline instance or ambient scheduler state. The one deliberate eager
+  compute is the slope statistics inside `mask_bad_slopes` (small array, avoids
+  a Dask shuffle) — it runs on the pipeline's own client via `Client.as_current`.
 - **Analysis stages are unconditional; do not add per-step `*_enabled` flags.**
   If a computation belongs to the standard analysis it is always a stage. A fit
   is therefore a normal stage like `median` or `slopes`.
@@ -128,6 +135,16 @@ type-only dependencies (as done in `pipelines/standard.py`).
   the final HDF5 archive (e.g. from a `ParamSpec`) should use types that standard
   h5 web viewers can render: flat lists/arrays of strings or scalars. Avoid
   nested containers, tuples, custom objects, and `None` values.
+- **Documentation.** Every public function, class, and module gets a
+  docstring; module docstrings state the module's responsibility and its key
+  invariants (see `pipelines/standard.py`, `settings.py`). Comments explain
+  *why*, not *what*: non-obvious constraints (axis layouts, chunk sizing,
+  dtype promotions, scheduler binding, deliberate eager computes) get a comment
+  at the point the assumption is made, and trivial code is not restated.
+  Docstrings that contradict the code are defects: update them in the same
+  commit, and flag wrong shapes/claims as bugs in review, not as nitpicks.
+  Match the docstring style of the module being edited (Google `Args:/Returns:`
+  in `processing/`, NumPy `Parameters`/`Returns` in `storage/`)
 
 ## Commands
 

@@ -18,7 +18,7 @@ from distributed import Client
 
 from apantias.fitting import GMM_PARAM_SPEC, fit_to_pixel_params
 from apantias.pipelines import StandardPipeline
-from apantias.pipelines.standard import PipelineStage
+from apantias.pipelines.standard import PipelineStage, StageContext, _load_offset, _resolve_offset
 from apantias.processing import apply_pixelwise, stats
 from apantias.settings import AnalysisSettings, AppSettings, FrameSettings
 
@@ -46,7 +46,7 @@ def _stage(name: str, inputs: list[str], output_name: str | None = None) -> Pipe
         name=name,
         output_name=output_name or name,
         inputs=inputs,
-        compute_fn=lambda _inputs: da.zeros((1,), chunks=(1,)),
+        compute_fn=lambda _inputs, _ctx: da.zeros((1,), chunks=(1,)),
         description=name,
     )
 
@@ -58,12 +58,9 @@ def _make_mixture_pixel(n_frames: int, rng: np.random.Generator) -> npt.NDArray[
     return rng.normal(locs[components], 0.5).astype(np.float64)
 
 
-def test_load_offset_without_ext_offset(tmp_path: Path) -> None:
-    """Without ext_offset the applied offset is a zero array of shape (n_rows, n_cols)."""
-    pipeline = StandardPipeline(_config(tmp_path))
-    offset = pipeline._load_offset()
-    assert offset.shape == (N_ROWS, N_COLS)
-    np.testing.assert_array_equal(np.asarray(offset.compute()), 0)
+def _ctx(pipeline: StandardPipeline, client: Client) -> StageContext:
+    """Build the runtime stage context for the pipeline's own config."""
+    return StageContext(config=pipeline.config, client=client)
 
 
 def test_load_offset_from_hdf5(tmp_path: Path) -> None:
@@ -72,8 +69,7 @@ def test_load_offset_from_hdf5(tmp_path: Path) -> None:
     with h5py.File(ext, "w") as f:
         f.create_dataset("offset", data=data)
 
-    pipeline = StandardPipeline(_config(tmp_path, ext_offset=Path(f"{ext}/offset")))
-    offset = pipeline._load_offset()
+    offset = _load_offset(Path(f"{ext}/offset"))
     np.testing.assert_array_equal(np.asarray(offset.compute()), data)
 
 
@@ -82,24 +78,30 @@ def test_load_offset_from_zarr(tmp_path: Path) -> None:
     data = np.arange(N_ROWS * N_COLS, dtype="float64").reshape(N_ROWS, N_COLS)
     zarr.open_array(str(ext), mode="w", shape=data.shape, chunks=data.shape, dtype="float64", zarr_format=3)[:] = data
 
-    pipeline = StandardPipeline(_config(tmp_path, ext_offset=ext))
-    offset = pipeline._load_offset()
+    offset = _load_offset(ext)
     np.testing.assert_array_equal(np.asarray(offset.compute()), data)
 
 
-def test_resolve_offset_uses_median_without_external(tmp_path: Path) -> None:
+def test_resolve_offset_uses_median_without_external(tmp_path: Path, client: Client) -> None:
     pipeline = StandardPipeline(_config(tmp_path))
     median = da.from_array(np.ones((N_ROWS, N_REPS, N_COLS)), chunks=(N_ROWS, N_REPS, N_COLS))  # type: ignore[reportArgumentType]
-    assert pipeline._resolve_offset({"median": median}) is median
+    assert _resolve_offset({"median": median}, _ctx(pipeline, client)) is median
 
 
-def test_resolve_offset_uses_external(tmp_path: Path) -> None:
+def test_resolve_offset_uses_external(tmp_path: Path, client: Client) -> None:
     ext = tmp_path / "ext_offset.zarr"
     zarr.open_array(str(ext), mode="w", shape=(N_ROWS, N_COLS), chunks=(N_ROWS, N_COLS), dtype="float64", zarr_format=3)
     pipeline = StandardPipeline(_config(tmp_path, ext_offset=ext))
     median = da.from_array(np.ones((N_ROWS, N_REPS, N_COLS)), chunks=(N_ROWS, N_REPS, N_COLS))  # type: ignore[reportArgumentType]
-    result = pipeline._resolve_offset({"median": median})
+    result = _resolve_offset({"median": median}, _ctx(pipeline, client))
     assert result.shape == (N_ROWS, N_COLS)
+
+
+def test_stage_context_fit_n_tiles_scales_with_workers(client: Client) -> None:
+    """The fit tile count is derived from the context's live client (4 tiles/worker)."""
+    ctx = StageContext(config=AppSettings(), client=client)
+    n_workers = len(client.scheduler_info()["workers"])
+    assert ctx.fit_n_tiles() == 4 * max(1, n_workers)
 
 
 def test_declare_stages_names_and_archive_flags(tmp_path: Path) -> None:
@@ -191,14 +193,14 @@ def test_downstream_stage_reloads_upstream_from_zarr(
         name="upstream",
         output_name="upstream",
         inputs=[],
-        compute_fn=lambda _inputs: da.from_array(np.ones(shape, dtype="float64"), chunks=shape),  # type: ignore[reportArgumentType]
+        compute_fn=lambda _inputs, _ctx: da.from_array(np.ones(shape, dtype="float64"), chunks=shape),  # type: ignore[reportArgumentType]
         description="upstream",
     )
     downstream = PipelineStage(
         name="downstream",
         output_name="downstream",
         inputs=["upstream"],
-        compute_fn=lambda inputs: inputs["upstream"] * 2.0,
+        compute_fn=lambda inputs, _ctx: inputs["upstream"] * 2.0,
         description="downstream",
     )
 
@@ -211,7 +213,7 @@ def test_downstream_stage_reloads_upstream_from_zarr(
 
     monkeypatch.setattr(StandardPipeline, "_write_to_zarr", corrupting_write)
 
-    pipeline._execute_pipeline([upstream, downstream], client)
+    pipeline._execute_pipeline([upstream, downstream], _ctx(pipeline, client))
 
     result = np.asarray(da.from_zarr(pipeline.paths.temp_root / "downstream").compute())
     # 3.0 (corrupted upstream) * 2 == 6.0, not 1.0 * 2 == 2.0.
@@ -247,7 +249,7 @@ def test_to_pipeline_registry(tmp_path: Path) -> None:
             zarr_format=3,
         )
 
-    registry = pipeline._to_pipeline_registry(stages)
+    registry = pipeline._to_pipeline_registry(stages, pipeline.config)
 
     assert {s.name for s in registry.archived()} == {
         "median",
@@ -274,8 +276,11 @@ def test_summary_lists_stages_inputs_and_archive(tmp_path: Path) -> None:
     assert "[no archive]" in raw_line
 
 
-def test_pixel_fit_attrs_round_trip_to_archive(tmp_path: Path, client: Client) -> None:
+def test_pixel_fit_attrs_round_trip_to_archive(tmp_path: Path, client: Client, monkeypatch: pytest.MonkeyPatch) -> None:
     """A full pipeline run writes pixel_fit ParamSpec attrs to Zarr and the HDF5 archive."""
+    # run() invokes the preflight validator, whose resource check reads the
+    # machine's resources; pin them so the test is environment-independent.
+    monkeypatch.setattr("apantias.runtime.resources.get_resources", lambda: (4, 32768))
     n_fit_frames = 50
     config = AppSettings(
         frame=FrameSettings(n_frames=n_fit_frames, n_rows=N_ROWS, n_reps=N_REPS, n_cols=N_COLS),
@@ -357,7 +362,7 @@ def test_pipeline_handles_nans_after_slope_masking(tmp_path: Path, client: Clien
         name="signals_corr",
         output_name="signals_corr",
         inputs=[],
-        compute_fn=lambda _inputs: da.from_array(
+        compute_fn=lambda _inputs, _ctx: da.from_array(
             signals_corr_data,
             chunks=signals_corr_data.shape,  # type: ignore[reportArgumentType]
         ),
@@ -367,14 +372,14 @@ def test_pipeline_handles_nans_after_slope_masking(tmp_path: Path, client: Clien
         name="slopes",
         output_name="slopes",
         inputs=["signals_corr"],
-        compute_fn=lambda inputs: stats.compute_slopes(inputs["signals_corr"]),
+        compute_fn=lambda inputs, _ctx: stats.compute_slopes(inputs["signals_corr"]),
         description="slopes",
     )
     signals_slope_corr = PipelineStage(
         name="signals_slope_corr",
         output_name="signals_slope_corr",
         inputs=["signals_corr", "slopes"],
-        compute_fn=lambda inputs: stats.mask_bad_slopes(
+        compute_fn=lambda inputs, _ctx: stats.mask_bad_slopes(
             inputs["slopes"],
             inputs["signals_corr"],
             slope_threshold=3.0,
@@ -385,14 +390,14 @@ def test_pipeline_handles_nans_after_slope_masking(tmp_path: Path, client: Clien
         name="signals",
         output_name="signals",
         inputs=["signals_slope_corr"],
-        compute_fn=lambda inputs: stats.compute_signals_mean(inputs["signals_slope_corr"]),
+        compute_fn=lambda inputs, _ctx: stats.compute_signals_mean(inputs["signals_slope_corr"]),
         description="signals",
     )
     pixel_fit_stage = PipelineStage(
         name="pixel_fit",
         output_name="pixel_fit",
         inputs=["signals"],
-        compute_fn=lambda inputs: apply_pixelwise(
+        compute_fn=lambda inputs, _ctx: apply_pixelwise(
             inputs["signals"],
             fit_to_pixel_params,
             n_params=GMM_PARAM_SPEC.n_params,
@@ -403,7 +408,7 @@ def test_pipeline_handles_nans_after_slope_masking(tmp_path: Path, client: Clien
 
     pipeline._execute_pipeline(
         [signals_corr, slopes_stage, signals_slope_corr, signals_stage, pixel_fit_stage],
-        client,
+        _ctx(pipeline, client),
     )
 
     signals_result = np.asarray(da.from_zarr(pipeline.paths.temp_root / "signals").compute())

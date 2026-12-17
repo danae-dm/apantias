@@ -1,11 +1,12 @@
 """Tests for apantias.runtime.cluster."""
 
+import logging
 import socket
 from pathlib import Path
 
 import pytest
 
-from apantias.runtime.cluster import get_node_name, init, resolve_worker_memory
+from apantias.runtime.cluster import get_node_name, init, resolve_worker_memory, warn_small_cluster
 
 
 def test_resolve_worker_memory_no_reduction() -> None:
@@ -87,8 +88,28 @@ def test_get_node_name_falls_back_to_hostname(monkeypatch: pytest.MonkeyPatch) -
     assert get_node_name() == socket.gethostname()
 
 
-def test_init_fails_with_insufficient_resources(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """cluster.init() refuses to start a cluster with fewer than 4 workers."""
+def test_warn_small_cluster_only_warns_below_recommendation(caplog: pytest.LogCaptureFixture) -> None:
+    """Fewer than the recommended workers logs a warning; >= recommended stays quiet."""
+    with caplog.at_level(logging.WARNING, logger="apantias.runtime.cluster"):
+        warn_small_cluster(1)
+        warn_small_cluster(3)
+        warn_small_cluster(4)
+    assert len(caplog.records) == 2
+    assert "1 Dask worker" in caplog.messages[0]
+    assert "3 Dask worker" in caplog.messages[1]
+
+
+def test_init_allows_small_clusters(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """cluster.init() starts a small cluster (with a warning) instead of refusing.
+
+    (2 cores, 4096 MB) previously raised RuntimeError: 2 workers < the old
+    hard 4-worker gate. Small allocations must run, just slowly.
+    """
     monkeypatch.setattr("apantias.runtime.resources.get_resources", lambda: (2, 4096))
-    with pytest.raises(RuntimeError, match="At least 4 workers are required"):
-        init(tmp_path / "dask_temp", dashboard=False, use_nanny=False)
+    client, cluster = init(tmp_path / "dask_temp", dashboard=False, use_nanny=False)
+    try:
+        n_workers = len(client.scheduler_info()["workers"])  # type: ignore[reportUnknownArgumentType, reportUnknownVariableType]
+        assert n_workers == 2
+    finally:
+        client.close()  # type: ignore[reportUnknownMemberType]
+        cluster.close()  # type: ignore[reportUnknownMemberType]

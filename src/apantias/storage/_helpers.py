@@ -28,14 +28,24 @@ def _resolve_range_indices(
     return list(range(spec.start, spec.resolve_stop(size), spec.step))
 
 
-def _frame_chunk_size(nreps: int, rows: int, cols: int, target_chunk_bytes: int) -> int:
+def _frame_chunk_size(
+    nreps: int,
+    rows: int,
+    cols: int,
+    target_chunk_bytes: int,
+    bytes_per_element: int = 2,
+) -> int:
     """Number of frames per write/compression chunk for the given ``nreps``.
 
-    Bounded so each chunk is at most ``target_chunk_bytes``, then
-    rounded down to the nearest multiple of 10 (or kept as 1 if tiny), so the
-    same write-unit budget is used for the HDF5 and Zarr pipelines.
+    Bounded so each chunk is at most ``target_chunk_bytes``, then rounded down
+    to the nearest multiple of 10 (or kept as 1 if tiny), so the same
+    write-unit budget is used for the HDF5 and Zarr pipelines.
+
+    ``bytes_per_element`` defaults to 2 (raw ``uint16`` detector data). Pass 4
+    for data widened to 4-byte dtypes (e.g. ``float32`` after the sign flip) so
+    the chunk-MB target is honest instead of silently doubling the chunk size.
     """
-    bytes_per_frame = rows * nreps * cols * 2
+    bytes_per_frame = rows * nreps * cols * bytes_per_element
     chunk_size = max(1, target_chunk_bytes // bytes_per_frame)
     if chunk_size >= 10:
         chunk_size = (chunk_size // 10) * 10

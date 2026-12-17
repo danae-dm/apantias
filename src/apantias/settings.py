@@ -1,26 +1,42 @@
 """
-Holds all the settings for apantias. The idea that a run is characterized by the settings file.
-Can load all settings from a .yaml file.
-if no Path is given and no default.yaml is present, a default.yaml is created
-and the default values are used.
+All settings for apantias. A run is characterised by its settings file.
 
-Each setting is owned by a Analysis class instance
+Settings are loaded from a single YAML file with :func:`load_config`. If no
+path is given and no ``default.yaml`` exists, a complete default config is
+written to the current directory and returned.
 
-Settings should be grouped in a structured way:
-    - runtime
-    - frame
+Settings are grouped into sections, one nested model per group:
 
-How to add new settings class:
-    - Define the class (eg. LoggingSettings)
-    - Add it to the AppSettings class
+    - ``runtime``: Dask cluster handling and resource limits,
+    - ``frame``: detector layout (inferred dimensions + chunking target),
+    - ``analysis``: input/output paths, ranges and analysis parameters.
 
-How to add new parameter to existing class:
+Rules of the settings system:
+
+    - Every non-excluded field — top-level and nested alike — MUST be present
+      in the YAML file, even when the model has a default. An incomplete or
+      stale config fails loudly with the missing field names instead of
+      silently falling back to internal defaults.
+    - ``schema_version`` records the YAML layout version. Bump it when the
+      layout changes so stale configs are detected explicitly.
+    - ``None`` is serialised as YAML ``null``; a bare ``None`` would load back
+      as the string "None".
+    - Fields with ``exclude=True`` (e.g. the inferred frame dimensions) are
+      runtime-only and populated by the preflight validator, not by YAML.
+
+How to add a new settings class:
+    - Define the class (e.g. ``LoggingSettings``)
+    - Add it to the ``AppSettings`` class
+
+How to add a new parameter to an existing class:
     - just add it to the class
-    - dont forget a default and description
-
-Add validation here later, so only sensible settings will be loaded before a run. (for example RAM/Core ratio)
+    - don't forget a default and a description
+    - the generated ``default.yaml`` then includes it; users regenerate their
+      config rather than editing it (schema backward compatibility is not
+      guaranteed)
 """
 
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, ClassVar, cast, get_origin
 
@@ -56,6 +72,11 @@ class RangeSpec(BaseModel):
         return len(self.indices(size))
 
     def __len__(self) -> int:
+        """Number of selected indices; requires a concrete ``stop``.
+
+        Ceiling division (``(stop - start + step - 1) // step``), clamped at 0
+        for empty (``start >= stop``) ranges.
+        """
         if self.stop == -1:
             raise ValueError(
                 "Cannot compute len() of RangeSpec with stop=-1 without dataset size. "
@@ -63,13 +84,19 @@ class RangeSpec(BaseModel):
             )
         return max(0, (self.stop - self.start + self.step - 1) // self.step)
 
-    def __iter__(self) -> "RangeSpec":  # type: ignore[return-value]
-        """Iterate to produce indices via Python's range()."""
-        self._iterator = iter(range(self.start, self.stop, self.step))
-        return self
+    def __iter__(self) -> Iterator[int]:  # type: ignore[reportIncompatibleMethodOverride]
+        """Yield the concrete indices, consistent with ``__len__``.
 
-    def __next__(self) -> int:
-        return next(self._iterator)
+        Raises ValueError for ``stop=-1`` exactly like ``__len__`` (the count is
+        unknown without a dataset size), so ``len(spec) == len(list(spec))``
+        always holds. Implemented as a generator so the (frozen) model stays
+        stateless and iterations are independent and re-entrant.
+        """
+        if self.stop == -1:
+            raise ValueError(
+                "Cannot iterate a RangeSpec with stop=-1 without dataset size. Use .indices(size) or .count(size)."
+            )
+        yield from range(self.start, self.stop, self.step)
 
 
 class RuntimeSettings(BaseModel):
@@ -179,10 +206,6 @@ class AnalysisSettings(BaseModel):
             "mean signal. Set to 0.0 to disable the filter."
         ),
     )
-    second_offset: bool = Field(
-        default=True,
-        description="[EXPERIMENTAL] Shifts the signals according to the pixel hist fit. Not currently used.",
-    )
     raw_sign_flip: bool = Field(
         default=True,
         description=(
@@ -195,6 +218,13 @@ class AnalysisSettings(BaseModel):
 
 class AppSettings(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="forbid")
+    schema_version: int = Field(
+        default=1,
+        description=(
+            "Version of the settings schema. Bumped when the YAML layout changes; "
+            "stale configs are then rejected with a clear error instead of silently using defaults."
+        ),
+    )
     runtime: RuntimeSettings = Field(default_factory=RuntimeSettings)
     frame: FrameSettings = Field(default_factory=FrameSettings)
     analysis: AnalysisSettings = Field(default_factory=AnalysisSettings)
@@ -209,12 +239,33 @@ def _get_field_descriptions(model: type[BaseModel]) -> dict[str, str]:
     return descriptions
 
 
+def _format_yaml_scalar(value: Any) -> str:
+    """Format a scalar for the hand-written YAML config dump.
+
+    ``None`` must be emitted as ``null``: a bare ``None`` is parsed by
+    ``yaml.safe_load`` as the *string* ``"None"``, which would break the
+    generated-config round trip (``load_config`` twice must yield the same
+    settings).
+    """
+    if value is None:
+        return "null"
+    return str(value)
+
+
 def _dump_config(cfg: AppSettings, path: Path) -> None:
     """Write default config to YAML with comments from field descriptions."""
     lines: list[str] = []
 
     dumped: dict[str, Any] = cfg.model_dump()
     for section_name, section_data in dumped.items():
+        if not isinstance(section_data, dict):
+            # Plain top-level scalar fields (e.g. schema_version).
+            field_info = AppSettings.model_fields.get(section_name)
+            if field_info is not None and field_info.description:
+                lines.append(f"# {field_info.description}")
+            lines.append(f"{section_name}: {_format_yaml_scalar(section_data)}")
+            continue
+
         section_value = getattr(cfg, section_name)
         model = cast(type[BaseModel], type(section_value))
         descriptions = _get_field_descriptions(model)
@@ -229,9 +280,9 @@ def _dump_config(cfg: AppSettings, path: Path) -> None:
                 lines.append(f"  {key}:")
                 nested = cast(dict[str, Any], value)
                 for sub_key, sub_value in nested.items():
-                    lines.append(f"    {sub_key}: {sub_value}")
+                    lines.append(f"    {sub_key}: {_format_yaml_scalar(sub_value)}")
             else:
-                lines.append(f"  {key}: {value}")
+                lines.append(f"  {key}: {_format_yaml_scalar(value)}")
 
     path.write_text("\n".join(lines) + "\n")
 
@@ -241,12 +292,14 @@ def _validate_complete(data: dict[str, Any], path: Path) -> list[str]:
 
     Fields marked with `exclude=True` in their Pydantic definition are internal
     runtime parameters (e.g. inferred from HDF5) and are not expected in YAML.
-    Every other field MUST be explicitly present in the YAML file, regardless
-    of whether it has a default value.  This prevents silent fallbacks to
-    internal defaults when a config is edited or outdated.
+    Every other field — top-level fields and nested sub-fields alike — MUST be
+    explicitly present in the YAML file, regardless of whether it has a default
+    value.  This prevents silent fallbacks to internal defaults when a config
+    is edited or outdated (e.g. an entirely missing ``runtime:`` section).
 
     Returns a list of dotted field paths that are missing.  Empty list means
-    the config is complete.
+    the config is complete.  Malformed sections (a scalar where a mapping is
+    expected) raise ``ValueError`` immediately with a clear message.
     """
     missing: list[str] = []
 
@@ -255,11 +308,10 @@ def _validate_complete(data: dict[str, Any], path: Path) -> list[str]:
             continue
 
         if field_name not in data:
-            if field_info.is_required():
-                missing.append(field_name)
+            missing.append(field_name)
             continue
 
-        section_data = cast(dict[str, Any], data[field_name])
+        section_data = data[field_name]
         # For Pydantic model fields (e.g. RuntimeSettings, AnalysisSettings),
         # check that every non-excluded sub-field is present in the YAML.
         # We check both the origin (for generic types like list[MyModel]) and
@@ -269,6 +321,10 @@ def _validate_complete(data: dict[str, Any], path: Path) -> list[str]:
         if model_cls is None and isinstance(field_info.annotation, type):
             model_cls = field_info.annotation
         if model_cls is not None and issubclass(model_cls, BaseModel):
+            if not isinstance(section_data, dict):
+                raise ValueError(
+                    f"Config file {path}: section '{field_name}' must be a mapping, got {type(section_data).__name__}"
+                )
             for sub_name, sub_info in model_cls.model_fields.items():
                 # Skip internal fields marked with exclude=True
                 if sub_info.exclude:
@@ -279,8 +335,6 @@ def _validate_complete(data: dict[str, Any], path: Path) -> list[str]:
                     missing.append(f"{field_name}.{sub_name}")
 
     return missing
-    if missing:
-        raise ValueError(f"{path}: missing required field(s): {', '.join(missing)}")
 
 
 def load_config(path: Path | None = None, *, quiet: bool = False) -> AppSettings:
@@ -351,6 +405,11 @@ def print_config(config: AppSettings) -> None:
 
     dumped: dict[str, Any] = config.model_dump()
     for section_name, section in dumped.items():
+        if not isinstance(section, dict):
+            # Plain top-level scalar fields (e.g. schema_version).
+            print(f"\n{section_name.upper()}: {section}")
+            continue
+
         print(f"\n{section_name.upper()}:")
         section_value = getattr(config, section_name)
         descriptions = _get_field_descriptions(cast(type[BaseModel], type(section_value)))

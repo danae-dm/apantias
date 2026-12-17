@@ -1,5 +1,9 @@
-"""Init:
-Defines what modules are exposed to the user.
+"""Public API surface of apantias.
+
+Imports the user-facing subpackages so ``import apantias`` exposes them all,
+and re-exports them via ``__all__`` (``from apantias import *``). Reads the
+installed package version from import metadata (falls back to
+``0.0.0+unknown`` when the package is not installed).
 """
 
 import importlib.metadata
@@ -7,7 +11,7 @@ import logging
 import multiprocessing
 import sys
 
-from . import fitting, inspect, pipelines, plot, preflight, processing, runtime, settings
+from . import fitting, inspect, pipelines, plot, preflight, processing, runtime, settings, storage
 
 # Set up logging for interactive environments (Jupyter)
 _logger = logging.getLogger(__name__)
@@ -24,7 +28,17 @@ except importlib.metadata.PackageNotFoundError:
 __author__ = "Florian Heinrich"
 __credits__ = "HEPHY Vienna"
 # controls what is imported by "from apantias import *"
-__all__: list[str] = ["fitting", "inspect", "pipelines", "plot", "preflight", "processing", "runtime", "settings"]
+__all__: list[str] = [
+    "fitting",
+    "inspect",
+    "pipelines",
+    "plot",
+    "preflight",
+    "processing",
+    "runtime",
+    "settings",
+    "storage",
+]
 
 
 # multiprocessing.current_process().name is 'MainProcess' in the parent Jupyter kernel.

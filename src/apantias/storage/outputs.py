@@ -42,10 +42,6 @@ class Pipeline:
     - which arrays are produced,
     - where each array is materialised on disk,
     - which arrays end up in the final HDF5 archive.
-
-    Note: Budget-related methods (`can_persist_in_memory`, `record_memory_use`,
-    `memory_used_bytes`) are not used in the current pipeline and are provided
-    for backward compatibility only.
     """
 
     analysis: AnalysisSettings
@@ -88,10 +84,6 @@ class Pipeline:
         attrs:
             Extra metadata copied onto the Zarr array and, for archived stages,
             onto the HDF5 dataset (e.g. ``ParamSpec.to_attrs()``).
-
-        Note: The ``is_branch_point`` parameter is no longer used and is kept
-        for backward compatibility only. All stages are treated as leaf outputs
-        that are written to Zarr and then archived.
         """
         if name in self._stages:
             raise ValueError(f"Stage '{name}' has already been declared")

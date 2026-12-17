@@ -171,8 +171,10 @@ def _read_and_transform(
     """Read a batch from HDF5 and apply the configured sign flip."""
     batch = _read_h5_batch(h5_path, dataset_name, batch_start_idx, batch_end_idx, frame_indices, nreps_indices)
     if raw_sign_flip:
-        # Cast to int32 first, then negate to avoid uint16->int16 overflow.
-        return batch.astype(np.int32) * -1
+        # int32 first avoids uint16 underflow on negation; the resulting values
+        # (magnitude <= 65535) are then stored exactly as float32, matching the
+        # dtype declared for the dask blocks in h5_to_dask.
+        return (batch.astype(np.int32) * -1).astype(np.float32)
     return batch
 
 
@@ -217,12 +219,21 @@ def h5_to_dask(
     # Resolve ranges from analysis settings.
     nreps_indices = _resolve_range_indices(analysis.nreps_range, raw_nreps)
     eval_nreps = len(nreps_indices)
-    chunk_size = _frame_chunk_size(eval_nreps, frame.rows, frame.cols, frame.target_chunk_bytes)
     frame_indices = _resolve_range_indices(analysis.frames_range, n_frames)
     n_output_frames = len(frame_indices)
 
     raw_sign_flip = analysis.raw_sign_flip
     storage_dtype: np.dtype[Any] = np.dtype("float32") if raw_sign_flip else np.dtype("uint16")
+    # Chunk against the actual storage dtype: the sign flip widens uint16 to
+    # 4-byte float32, so assuming 2 bytes/elem would double the chunk-MB target.
+    chunk_size = _frame_chunk_size(
+        eval_nreps,
+        frame.rows,
+        frame.cols,
+        frame.target_chunk_bytes,
+        bytes_per_element=storage_dtype.itemsize,
+    )
+
     _logger.info(
         "h5_to_dask: raw_sign_flip=%s, output shape %s, chunk_size=%d frames.",
         raw_sign_flip,
@@ -243,7 +254,11 @@ def h5_to_dask(
     for batch_start in range(0, n_output_frames, chunk_size):
         batch_end = min(batch_start + chunk_size, n_output_frames)
 
-        # Translate output-frame offsets to actual HDF5 frame indices.
+        # Translate output-frame offsets to actual HDF5 frame indices: the
+        # batch spans the *contiguous* raw range covered by this chunk of
+        # selected frames (with step > 1 that includes skipped frames, which
+        # are filtered out after the read). The final batch extends to one
+        # past the last selected frame.
         h5_start = frame_indices[batch_start]
         h5_end = frame_indices[batch_end] if batch_end < n_output_frames else frame_indices[-1] + 1
 

@@ -154,6 +154,29 @@ def test_compute_slopes(tmp_path: Path) -> None:
     np.testing.assert_allclose(result, 1.0, atol=1e-10)
 
 
+def test_compute_slopes_with_rep_start_and_step(tmp_path: Path) -> None:
+    """Slopes are fitted against the actual repetition indices, not array positions.
+
+    nreps_range(start=1, step=2) selects reps 1, 3, 5, 7. Data whose value
+    equals the actual rep index must give slope 1.0; fitting against the raw
+    positions 0..3 (the old behaviour) would report 2.0.
+    """
+    rep_indices = [1, 3, 5, 7]  # start=1, step=2
+    data: npt.NDArray[np.float64] = np.empty((N_FRAMES, N_ROWS, len(rep_indices), N_COLS), dtype=np.float64)
+    for pos, rep_index in enumerate(rep_indices):
+        data[:, :, pos, :] = rep_index  # value == actual rep index -> slope 1.0
+
+    d = _from_array(data, chunks=(N_FRAMES, N_ROWS, len(rep_indices), N_COLS))
+    out = tmp_path / "slopes_stepped.zarr"
+    compute_slopes(d, rep_start=1, rep_step=2).to_zarr(out, overwrite=True)  # type: ignore[reportUnknownMemberType]
+    np.testing.assert_allclose(_read_zarr(out), 1.0, atol=1e-10)
+
+    # Default (positions 0..3 as indices) would yield slope 2.0: the fix is observable.
+    out_default = tmp_path / "slopes_default.zarr"
+    compute_slopes(d).to_zarr(out_default, overwrite=True)  # type: ignore[reportUnknownMemberType]
+    np.testing.assert_allclose(_read_zarr(out_default), 2.0, atol=1e-10)
+
+
 def test_mask_bad_slopes_scaled_mad(tmp_path: Path) -> None:
     """Outlier pixels are masked across all repetitions using scaled MAD."""
     signals = np.ones((N_FRAMES, N_ROWS, N_REPS, N_COLS), dtype=np.float64)
@@ -189,14 +212,44 @@ def test_mask_bad_slopes_disabled(tmp_path: Path) -> None:
     np.testing.assert_array_equal(result_np, signals)
 
 
-def test_mask_bad_slopes_rejects_nan() -> None:
-    """NaN values in slopes raise a clear error."""
+def test_mask_bad_slopes_tolerates_nan_slopes(tmp_path: Path) -> None:
+    """NaN slopes must not raise: NaN pixels are never outliers, real outliers still are.
+
+    Stages after common-mode correction are required to tolerate NaNs (an
+    external offset with a NaN propagates through common modes into the
+    slopes), so a NaN slope is simply never flagged as an outlier.
+    """
     signals = np.ones((N_FRAMES, N_ROWS, N_REPS, N_COLS), dtype=np.float64)
     slopes = np.zeros((N_FRAMES, N_ROWS, N_COLS), dtype=np.float64)
     slopes[0, 0, 0] = np.nan
+    slopes[1, 1, 1] = 100.0  # real outlier
 
     s = _from_array(signals, chunks=(N_FRAMES, N_ROWS, N_REPS, N_COLS))
     slopes_d = _from_array(slopes, chunks=(N_FRAMES, N_ROWS, N_COLS))
 
-    with pytest.raises(ValueError, match="no NaN values should be present"):
-        mask_bad_slopes(slopes_d, s, slope_threshold=3.0)
+    out = tmp_path / "masked.zarr"
+    result = mask_bad_slopes(slopes_d, s, slope_threshold=3.0)
+    result.to_zarr(out, overwrite=True)  # type: ignore[reportUnknownMemberType]
+    result_np = _read_zarr(out)
+
+    # The real outlier is masked in all repetitions.
+    assert np.isnan(result_np[1, 1, :, 1]).all()
+    # The NaN-slope pixel is NOT masked as an outlier (stays 1.0 everywhere).
+    assert not np.isnan(result_np[0, 0, :, 0]).any()
+    assert (result_np[0, 0, :, 0] == 1.0).all()
+
+
+def test_mask_bad_slopes_all_nan_slopes_returns_signals(tmp_path: Path) -> None:
+    """With no finite slopes, masking is skipped and signals pass through unchanged."""
+    signals = np.ones((N_FRAMES, N_ROWS, N_REPS, N_COLS), dtype=np.float64)
+    slopes = np.full((N_FRAMES, N_ROWS, N_COLS), np.nan, dtype=np.float64)
+
+    s = _from_array(signals, chunks=(N_FRAMES, N_ROWS, N_REPS, N_COLS))
+    slopes_d = _from_array(slopes, chunks=(N_FRAMES, N_ROWS, N_COLS))
+
+    out = tmp_path / "masked_all_nan.zarr"
+    result = mask_bad_slopes(slopes_d, s, slope_threshold=3.0)
+    result.to_zarr(out, overwrite=True)  # type: ignore[reportUnknownMemberType]
+    result_np = _read_zarr(out)
+
+    np.testing.assert_array_equal(result_np, signals)

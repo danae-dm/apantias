@@ -60,7 +60,15 @@ def _read_h5_batch(
     frame_indices: list[int] | None = None,
     nreps_indices: list[int] | None = None,
 ) -> npt.NDArray[Any]:
-    """Read one batch of frames from an HDF5 dataset as a NumPy array."""
+    """Read one batch of frames from an HDF5 dataset as a NumPy array.
+
+    ``batch_start``/``batch_end`` are *raw* HDF5 frame indices delimiting the
+    contiguous span covered by the requested frames. The configured frames
+    (``frame_indices``) and repetitions (``nreps_indices``) are then filtered
+    out of that span. Note the transient memory consequence: the contiguous
+    span (all raw repetitions, including skipped frames when
+    ``frames_range.step > 1``) is materialized first and only then sliced.
+    """
     with h5py.File(h5_path, "r") as f:
         ds = cast(h5py.Dataset, f[dataset_name])
         # h5py has no type stubs; cast the slice result to the expected ndarray.

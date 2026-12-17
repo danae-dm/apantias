@@ -325,6 +325,9 @@ def fit_to_pixel_params(data: NDArray[np.float64]) -> NDArray[np.float64]:
     failed = np.full(GMM_PARAM_SPEC.n_params, np.nan, dtype=np.float64)
     failed[-1] = 0.0  # converged = 0
 
+    # The except is deliberately broad: a pixel that cannot be fit must never
+    # abort the stage (see AGENTS.md). Failures stay observable through the
+    # ``converged`` flag in the output, not through exceptions.
     try:
         result = fit_three_gaussian_mixture(data)
     except Exception:

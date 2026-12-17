@@ -1,7 +1,10 @@
 """Preflight validation and parameter inference for apantias analysis pipelines.
 
 This module inspects the user configuration and input HDF5 dataset before any
-heavy computational resources (such as Dask clusters or Zarr stores) are allocated.
+heavy computational resources (such as Dask clusters or Zarr stores) are
+allocated. It can be run standalone and is also invoked automatically at the
+start of :meth:`StandardPipeline.run <apantias.pipelines.StandardPipeline.run>`
+(idempotent: a second run only re-reads file metadata).
 
 Key responsibilities:
     1. Inspects the HDF5 input file and confirms it contains exactly one 4D dataset.
@@ -221,7 +224,7 @@ class PreflightValidator:
     def check_external_offset(self) -> None:
         """Verify the external offset (zarr store or HDF5 dataset) exists and fits the data."""
         ext = self.ctx.config.analysis.ext_offset
-        if ext is None or str(ext) == "None":
+        if ext is None:
             return
 
         h5_ref = split_h5_dataset_path(ext)
@@ -310,17 +313,18 @@ class PreflightValidator:
         )
 
     def check_resources(self) -> None:
-        """Verify enough CPU cores and RAM are available to run at least 4 Dask workers."""
+        """Warn when fewer than the recommended number of Dask workers fit the allocation.
+
+        Small allocations are not an error: the pipeline runs (slowly) with a
+        single worker. The recommendation lives in
+        ``cluster.warn_small_cluster`` so this check and ``cluster.init``
+        cannot drift apart.
+        """
         detected_cores, total_ram_mb = resources_module.get_resources()
         n_workers, _per_worker_mb = cluster_module.resolve_worker_memory(
             detected_cores, total_ram_mb, self.ctx.config.runtime.min_worker_memory_mb
         )
-        if n_workers < 4:
-            self.ctx.add_error(
-                f"Insufficient compute resources: only {n_workers} Dask worker(s) can be "
-                f"started while guaranteeing {self.ctx.config.runtime.min_worker_memory_mb} MB RAM per worker "
-                f"(available: {detected_cores} cores, {total_ram_mb} MB RAM). At least 4 workers are required."
-            )
+        cluster_module.warn_small_cluster(n_workers)
 
     def _populate_frame_settings(self) -> AppSettings:
         """Create an AppSettings copy populated with all 4 dimensions and resolved slice ranges."""
@@ -361,7 +365,7 @@ class PreflightValidator:
 
         ext_offset = analysis.ext_offset
         ext_offset_line = None
-        if ext_offset is not None and str(ext_offset) != "None":
+        if ext_offset is not None:
             shape_str = str(self.ctx.ext_offset_shape) if self.ctx.ext_offset_shape is not None else "unknown"
             ext_offset_line = f"  Ext offset:  {ext_offset} (shape={shape_str})"
 

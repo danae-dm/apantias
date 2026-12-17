@@ -4,12 +4,16 @@
 
 """Statistical reductions used by the standard analysis."""
 
+import logging
+
 import dask.array as da
 import numpy as np
 
 from .axis import COL, FRAME, REP
 
 _MAD_SCALE = 1.4826  # scales MAD to approximate std for normal data
+
+_logger = logging.getLogger(__name__)
 
 
 def compute_median(data_p: da.Array) -> da.Array:
@@ -22,6 +26,8 @@ def compute_median(data_p: da.Array) -> da.Array:
         Median per pixel and repetition with shape (n_rows, n_reps, n_cols).
     """
     median_array: da.Array = da.median(data_p, axis=(FRAME))  # type: ignore[reportUnknownMemberType]
+    # The result is tiny ((n_rows, n_reps, n_cols)); a single chunk keeps it
+    # whole for the offset-correction stage's broadcast and the archive.
     return median_array.rechunk(-1)  # type: ignore[reportUnknownMemberType]
 
 
@@ -73,19 +79,26 @@ def compute_common_modes(data: da.Array) -> da.Array:
     return da.median(data, axis=COL)  # type: ignore[reportUnknownMemberType]
 
 
-def compute_slopes(data: da.Array) -> da.Array:
+def compute_slopes(data: da.Array, *, rep_start: int = 0, rep_step: int = 1) -> da.Array:
     """Compute linear slope of signal versus repetition index.
 
     Args:
         data: Corrected signals with shape (n_frames, n_rows, n_reps, n_cols).
+        rep_start: Repetition index of the first selected repetition
+            (``nreps_range.start``).
+        rep_step: Stride between consecutive selected repetitions
+            (``nreps_range.step``).
 
     Returns:
         Slopes per pixel with shape (n_frames, n_rows, n_cols).
-        Computed by fitting a line to the repetition axis (axis 2).
+        Computed by fitting a line to the repetition axis (axis 2) at the
+        *actual* repetition indices ``rep_start + i * rep_step``, so a
+        ``nreps_range.step != 1`` yields slopes versus the real repetition
+        index rather than versus the position in the selected array.
     """
     # shape is (n_frames, n_rows, n_reps, n_cols)
-    n = data.shape[REP]  # nreps
-    x = np.arange(n, dtype=np.float64)  # plain NumPy, tiny
+    n = data.shape[REP]  # number of selected repetitions
+    x = rep_start + np.arange(n, dtype=np.float64) * rep_step  # plain NumPy, tiny
     x_dev = x - x.mean()  # plain NumPy
     denominator = float((x_dev**2).sum())  # scalar, computed now
 
@@ -100,30 +113,14 @@ def subtract(data: da.Array, common_modes: da.Array) -> da.Array:
 
     Args:
         data: Offset-corrected data with shape (n_frames, n_rows, n_reps, n_cols).
-        common_modes: Common-mode signal with shape (n_frames, n_reps, n_cols).
+        common_modes: Common-mode signal with shape (n_frames, n_rows, n_reps).
 
     Returns:
         Common-mode corrected data with same shape as input.
     """
-    # common_modes has shape (n_frames, n_reps, n_cols); the trailing None
-    # restores the row axis so the subtraction broadcasts per pixel.
+    # common_modes has shape (n_frames, n_rows, n_reps); the trailing None
+    # restores the column axis so the subtraction broadcasts per pixel.
     return data - common_modes[:, :, :, None]  # type: ignore[reportUnknownVariableType]
-
-
-def compute_msd(data: da.Array) -> da.Array:
-    """Compute mean squared deviation of the corrected signal.
-
-    Args:
-        data: Corrected signals with shape (n_frames, n_rows, n_reps, n_cols).
-
-    Returns:
-        MSD per pixel with shape (n_rows, n_cols).
-        Computed as mean of squared values across frame and rep axes.
-    """
-    squared_diff = data**2  # type: ignore[reportUnknownVariableType]
-    msd_array: da.Array = da.mean(squared_diff, axis=(FRAME, REP))  # type: ignore[reportUnknownMemberType]
-    # Output is tiny (n_rows, n_cols); one chunk is fine.
-    return msd_array.rechunk(-1)  # type: ignore[reportUnknownMemberType]
 
 
 def compute_signals_mean(signals: da.Array) -> da.Array:
@@ -153,6 +150,13 @@ def mask_bad_slopes(
     median are marked as bad, and all repetitions of those pixels in
     ``signals`` are replaced with ``np.nan``.
 
+    NaN handling: NaN (or infinite) slopes never raise here, as required of
+    stages after common-mode correction. The center and MAD are computed over
+    the finite slopes only, and a non-finite slope simply never qualifies as
+    an outlier. NaNs already present in ``signals`` propagate downstream
+    untouched. If no finite slopes exist at all, masking is skipped and
+    ``signals`` is returned unchanged (a warning is logged).
+
     If ``slope_threshold`` is 0, ``signals`` is returned unchanged.
 
     Args:
@@ -163,9 +167,6 @@ def mask_bad_slopes(
 
     Returns:
         Copy of ``signals`` with outlier pixels masked by ``np.nan``.
-
-    Raises:
-        ValueError: If ``slopes`` contains NaN values.
     """
     if slope_threshold == 0:
         return signals
@@ -173,12 +174,16 @@ def mask_bad_slopes(
     # Slopes is small (frames * rows * cols). Compute median/MAD eagerly to
     # avoid expensive Dask P2P shuffle/rechunk operations from da.median on a
     # flattened array. The actual masking of the full signal stays lazy.
-    slopes_np = slopes.compute()  # type: ignore[reportUnknownVariableType]
-    if np.isnan(slopes_np).any():
-        raise ValueError("no NaN values should be present in slopes at this stage")
+    slopes_np = slopes.compute()  # type: ignore[reportUnknownMemberType]
+    finite_slopes = slopes_np[np.isfinite(slopes_np)]
+    if finite_slopes.size == 0:
+        _logger.warning(
+            "mask_bad_slopes: no finite slope values; skipping masking. NaNs in the signals will propagate downstream."
+        )
+        return signals
 
-    center = float(np.median(slopes_np))
-    scaled_mad = float(np.median(np.abs(slopes_np - center))) * _MAD_SCALE
+    center = float(np.median(finite_slopes))
+    scaled_mad = float(np.median(np.abs(finite_slopes - center))) * _MAD_SCALE
 
     outliers = da.abs(slopes - center) > slope_threshold * scaled_mad  # type: ignore[reportUnknownVariableType]
     # Align the outlier mask with the chunking of the full signal array before

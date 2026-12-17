@@ -3,8 +3,11 @@
 Each pipeline stage is fully self-contained and uniform:
 
 - ``inputs``: names of the upstream stage outputs this stage depends on,
-- ``compute_fn``: a callable ``(inputs: dict[str, da.Array]) -> da.Array`` that
-  builds the (lazy) computation from its inputs; source stages receive ``{}``,
+- ``compute_fn``: a callable ``(inputs, ctx) -> da.Array`` that builds the
+  (lazy) computation from its inputs; source stages receive ``{}``. All
+  runtime information (the validated, enriched settings and the active Dask
+  client) is passed explicitly through the :class:`StageContext` — stages
+  never close over the pipeline instance or global scheduler state,
 - ``output_name``: the Zarr dataset the result is written to,
 - ``description``: metadata written to the archive,
 - ``is_archived``: whether the output is copied to the final HDF5 archive.
@@ -18,8 +21,11 @@ The pipeline runs stages in declaration (dependency) order. Each stage:
 
 The raw conversion is expressed as stages too: ``raw_framewise`` performs the
 HDF5 -> (frame-chunked) Zarr conversion and ``raw_pixelwise`` rechunks the
-result so every pixel lives in a single chunk. Memory is bounded by the chunk
-size: workers process one chunk at a time and nothing is kept in worker memory.
+result so every pixel lives in a single chunk. Distributed stages are
+bounded by the chunk size: workers process one chunk at a time. The
+slope-masking stage is the one deliberate exception: it computes the (much
+smaller) slope statistics eagerly in the driver to avoid a Dask shuffle,
+running on the pipeline's own client via ``Client.as_current``.
 """
 
 from __future__ import annotations
@@ -32,7 +38,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import dask.array as da
-import numpy as np
 import zarr
 
 from apantias.fitting import GMM_PARAM_SPEC, fit_to_pixel_params
@@ -46,6 +51,113 @@ if TYPE_CHECKING:
     from apantias.storage.outputs import Pipeline
 
 _logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class StageContext:
+    """Runtime context passed to every stage's compute function.
+
+    Stages receive all runtime information — the validated and
+    preflight-enriched settings plus the active Dask client — explicitly
+    through this context. Compute functions never close over the pipeline
+    instance or over ambient scheduler state, so a declared pipeline executes
+    identically no matter where it was declared (``summary()`` vs ``run()``).
+    """
+
+    config: AppSettings
+    client: Client
+
+    def fit_n_tiles(self) -> int:
+        """Spatial tile count for per-pixel fits: ~4 tiles per Dask worker."""
+        workers = cast("dict[str, Any]", self.client.scheduler_info()["workers"])
+        return tiles_for_workers(len(workers))
+
+
+def _load_offset(ext: Path) -> da.Array:
+    """Load an external offset from an HDF5 dataset reference or Zarr path.
+
+    ``ext`` must be a concrete path; the ``ext_offset is None`` case is handled
+    by the caller (``_resolve_offset``), which falls back to the pixel median.
+    """
+    from apantias.storage.hdf5 import load_h5_dataset, split_h5_dataset_path
+
+    h5_ref = split_h5_dataset_path(ext)
+    if h5_ref is not None:
+        # HDF5 file: load as dask array (small, so eager reading is fine)
+        file_path, dataset_name = h5_ref
+        return load_h5_dataset(file_path, dataset_name)
+    # Zarr path
+    return da.from_zarr(ext)  # type: ignore[reportUnknownVariableType]
+
+
+def _resolve_offset(inputs: dict[str, da.Array], ctx: StageContext) -> da.Array:
+    """Return the external offset if configured, otherwise the median.
+
+    Without ``ext_offset`` the per-pixel median of shape
+    ``(n_rows, n_reps, n_cols)`` is used; a configured external offset may be
+    ``(n_rows, n_cols)`` or ``(n_rows, n_reps, n_cols)`` (preflight validates
+    the shape against the *selected* repetitions).
+    """
+    ext = ctx.config.analysis.ext_offset
+    if ext is None:
+        return inputs["median"]
+    return _load_offset(ext)
+
+
+def _compute_raw_framewise(inputs: dict[str, da.Array], ctx: StageContext) -> da.Array:
+    from apantias.storage.zarr import h5_to_dask
+
+    return h5_to_dask(ctx.config.analysis.h5_file, ctx.config.frame, ctx.config.analysis)
+
+
+def _compute_raw_pixelwise(inputs: dict[str, da.Array], ctx: StageContext) -> da.Array:
+    return inputs["raw_framewise"].rechunk((-1, 1, -1, 1))  # type: ignore[reportArgumentType]
+
+
+def _compute_median(inputs: dict[str, da.Array], ctx: StageContext) -> da.Array:
+    return stats.compute_median(inputs["raw_pixelwise"])
+
+
+def _compute_offset_corr(inputs: dict[str, da.Array], ctx: StageContext) -> da.Array:
+    return stats.compute_offset_corr(inputs["raw_framewise"], _resolve_offset(inputs, ctx))
+
+
+def _compute_common_modes(inputs: dict[str, da.Array], ctx: StageContext) -> da.Array:
+    return stats.compute_common_modes(inputs["offset_corr"])
+
+
+def _compute_signals_corr(inputs: dict[str, da.Array], ctx: StageContext) -> da.Array:
+    return stats.subtract(inputs["offset_corr"], inputs["common_modes"])
+
+
+def _compute_slopes(inputs: dict[str, da.Array], ctx: StageContext) -> da.Array:
+    nreps_range = ctx.config.analysis.nreps_range
+    return stats.compute_slopes(
+        inputs["signals_corr"],
+        rep_start=nreps_range.start,
+        rep_step=nreps_range.step,
+    )
+
+
+def _compute_signals_slope_corr(inputs: dict[str, da.Array], ctx: StageContext) -> da.Array:
+    return stats.mask_bad_slopes(
+        inputs["slopes"],
+        inputs["signals_corr"],
+        ctx.config.analysis.slope_threshold,
+    )
+
+
+def _compute_signals(inputs: dict[str, da.Array], ctx: StageContext) -> da.Array:
+    return stats.compute_signals_mean(inputs["signals_slope_corr"])
+
+
+def _compute_pixel_fit(inputs: dict[str, da.Array], ctx: StageContext) -> da.Array:
+    return apply_pixelwise(
+        inputs["signals"],
+        fit_to_pixel_params,
+        n_params=GMM_PARAM_SPEC.n_params,
+        n_tiles=ctx.fit_n_tiles(),
+    )
 
 
 @dataclass
@@ -62,12 +174,13 @@ class PipelineStage:
     inputs: list[str]
     """Names of upstream outputs this stage depends on."""
 
-    compute_fn: Callable[[dict[str, da.Array]], da.Array]
+    compute_fn: Callable[[dict[str, da.Array], StageContext], da.Array]
     """Function that maps the loaded inputs to the (lazy) output array.
 
-    Always called with exactly one argument: a mapping from each name declared
-    in :attr:`inputs` to the corresponding Dask array loaded from Zarr. Source
-    stages receive an empty mapping.
+    Always called with exactly two arguments: a mapping from each name declared
+    in :attr:`inputs` to the corresponding Dask array loaded from Zarr, and the
+    runtime :class:`StageContext` (validated settings + active Dask client).
+    Source stages receive an empty mapping.
     """
 
     description: str
@@ -98,7 +211,11 @@ class StandardPipeline:
     independently. No intermediate persistence - everything goes to Zarr.
 
     Args:
-        config: Validated AppSettings with analysis parameters.
+        config: AppSettings with analysis parameters. It does not need to be
+            preflight-enriched: ``run()`` validates it with
+            :class:`~apantias.preflight.PreflightValidator` and drives the run
+            with the enriched copy (inferred frame dimensions, resolved range
+            stops). ``summary()`` uses the config as given, for display only.
         client: Optional Dask client. If provided, the pipeline runs on this
                 distributed cluster. If not provided, a local cluster is
                 created and cleaned up internally.
@@ -112,44 +229,53 @@ class StandardPipeline:
         self._provided_client: Client | None = client
         self._internal_client: Client | None = None
         self._internal_cluster: LocalCluster | None = None
-        # The client the pipeline is currently executing on (provided or internal).
-        self._active_client: Client | None = None
 
     def run(self) -> list[str]:
-        """Run all pipeline stages and return list of archived stage names."""
+        """Run all pipeline stages and return list of archived stage names.
+
+        The configuration and input HDF5 file are validated with
+        :class:`~apantias.preflight.PreflightValidator` before any heavy
+        resources are started, and the enriched settings (inferred frame
+        dimensions, resolved range stops) drive the run. A direct ``run()`` is
+        therefore equivalent to running preflight manually first.
+        """
+        from apantias.preflight import PreflightValidator
         from apantias.runtime.cluster import init as _init_cluster
         from apantias.storage.hdf5 import write_analysis_outputs_to_h5
+
+        # Validate config + input file; enrich frame settings and range stops.
+        config = PreflightValidator(self.config).validate(quiet=True)
 
         # Handle cluster setup/teardown
         if self._provided_client is None:
             self._internal_client, self._internal_cluster = _init_cluster(
-                self.config.runtime.dask_temp,
-                min_worker_memory_mb=self.config.runtime.min_worker_memory_mb,
-                dashboard=self.config.runtime.dask_dashboard,
+                config.runtime.dask_temp,
+                min_worker_memory_mb=config.runtime.min_worker_memory_mb,
+                dashboard=config.runtime.dask_dashboard,
+                use_nanny=config.runtime.dask_nanny,
             )
             client: Client = self._internal_client  # type: ignore[assignment]
         else:
             client = self._provided_client
-
-        self._active_client = client
 
         try:
             stages = self._declare_stages()
             self._validate_stages(stages)
             archived = [s.name for s in stages if s.is_archived]
 
+            ctx = StageContext(config=config, client=client)
             t0 = time.perf_counter()
             _logger.info("Executing pipeline stages: %s", [s.name for s in stages])
-            self._execute_pipeline(stages, client)  # type: ignore[arg-type]
+            self._execute_pipeline(stages, ctx)
             _logger.info("Pipeline finished in %.2fs", time.perf_counter() - t0)
 
             # Archive tagged outputs to HDF5
             t0 = time.perf_counter()
             _logger.info("Archiving stages: %s", archived)
             write_analysis_outputs_to_h5(
-                self._to_pipeline_registry(stages),
-                Path(self.config.analysis.h5_archive),
-                config=self.config,
+                self._to_pipeline_registry(stages, config),
+                Path(config.analysis.h5_archive),
+                config=config,
             )
             _logger.info("Archive finished in %.2fs", time.perf_counter() - t0)
 
@@ -178,13 +304,13 @@ class StandardPipeline:
                 _logger.warning("Failed to remove temp store %s: %s", path, exc)
 
     def _declare_stages(self) -> list[PipelineStage]:
-        """Declare all pipeline stages in dependency order."""
-        from apantias.storage.zarr import h5_to_dask
+        """Declare all pipeline stages in dependency order.
 
-        h5_file = Path(self.config.analysis.h5_file)
-        frame = self.config.frame
-        analysis = self.config.analysis
-
+        The declaration is pure: it reads no live client or scheduler state.
+        All runtime information reaches the compute functions through the
+        :class:`StageContext` at execution time, so ``summary()`` and
+        ``run()`` always declare identical stages.
+        """
         # Order matters: dependencies must be declared before dependents.
         stages: list[PipelineStage] = [
             # Raw HDF5 -> frame-chunked Zarr (source stage).
@@ -192,7 +318,7 @@ class StandardPipeline:
                 name="raw_framewise",
                 output_name="raw_framewise",
                 inputs=[],
-                compute_fn=lambda _inputs: h5_to_dask(h5_file, frame, analysis),
+                compute_fn=_compute_raw_framewise,
                 description="Raw detector frames converted from HDF5 to frame-chunked Zarr",
                 is_archived=False,
             ),
@@ -201,7 +327,7 @@ class StandardPipeline:
                 name="raw_pixelwise",
                 output_name="raw_pixelwise",
                 inputs=["raw_framewise"],
-                compute_fn=lambda inputs: inputs["raw_framewise"].rechunk((-1, 1, -1, 1)),  # type: ignore[reportArgumentType]
+                compute_fn=_compute_raw_pixelwise,
                 description="Raw frames rechunked to one pixel per chunk (all frames and repetitions)",
                 is_archived=False,
             ),
@@ -210,7 +336,7 @@ class StandardPipeline:
                 name="median",
                 output_name="median",
                 inputs=["raw_pixelwise"],
-                compute_fn=lambda inputs: stats.compute_median(inputs["raw_pixelwise"]),
+                compute_fn=_compute_median,
                 description="Pixel-wise median across frames",
                 is_archived=True,
             ),
@@ -219,10 +345,7 @@ class StandardPipeline:
                 name="offset_corr",
                 output_name="offset_corr",
                 inputs=["median", "raw_framewise"],
-                compute_fn=lambda inputs: stats.compute_offset_corr(
-                    inputs["raw_framewise"],
-                    self._resolve_offset(inputs),
-                ),
+                compute_fn=_compute_offset_corr,
                 description="Raw frames corrected by external offset or pixel median",
                 is_archived=False,  # intermediate
             ),
@@ -231,9 +354,7 @@ class StandardPipeline:
                 name="common_modes",
                 output_name="common_modes",
                 inputs=["offset_corr"],
-                compute_fn=lambda inputs: stats.compute_common_modes(
-                    inputs["offset_corr"],
-                ),
+                compute_fn=_compute_common_modes,
                 description="Common-mode signal per frame, row and repetition",
                 is_archived=False,  # intermediate
             ),
@@ -242,10 +363,7 @@ class StandardPipeline:
                 name="signals_corr",
                 output_name="signals_corr",
                 inputs=["offset_corr", "common_modes"],
-                compute_fn=lambda inputs: stats.subtract(
-                    inputs["offset_corr"],
-                    inputs["common_modes"],
-                ),
+                compute_fn=_compute_signals_corr,
                 description="Offset- and common-mode-corrected detector signal",
                 is_archived=False,
             ),
@@ -253,9 +371,7 @@ class StandardPipeline:
                 name="slopes",
                 output_name="slopes",
                 inputs=["signals_corr"],
-                compute_fn=lambda inputs: stats.compute_slopes(
-                    inputs["signals_corr"],
-                ),
+                compute_fn=_compute_slopes,
                 description="Linear slope of signal versus repetition index",
                 is_archived=True,
             ),
@@ -263,11 +379,7 @@ class StandardPipeline:
                 name="signals_slope_corr",
                 output_name="signals_slope_corr",
                 inputs=["signals_corr", "slopes"],
-                compute_fn=lambda inputs: stats.mask_bad_slopes(
-                    inputs["slopes"],
-                    inputs["signals_corr"],
-                    self.config.analysis.slope_threshold,
-                ),
+                compute_fn=_compute_signals_slope_corr,
                 description="Mask repetitions whose pixel slopes are scaled-MAD outliers",
                 is_archived=True,
             ),
@@ -275,9 +387,7 @@ class StandardPipeline:
                 name="signals",
                 output_name="signals",
                 inputs=["signals_slope_corr"],
-                compute_fn=lambda inputs: stats.compute_signals_mean(
-                    inputs["signals_slope_corr"],
-                ),
+                compute_fn=_compute_signals,
                 description="Mean across n_reps after slope outlier masking",
                 is_archived=True,
             ),
@@ -286,12 +396,7 @@ class StandardPipeline:
                 name="pixel_fit",
                 output_name="pixel_fit",
                 inputs=["signals"],
-                compute_fn=lambda inputs: apply_pixelwise(
-                    inputs["signals"],
-                    fit_to_pixel_params,
-                    n_params=GMM_PARAM_SPEC.n_params,
-                    n_tiles=self._fit_n_tiles(),
-                ),
+                compute_fn=_compute_pixel_fit,
                 description="Per-pixel 3-Gaussian-mixture fit of the averaged signal",
                 is_archived=True,
                 attrs=GMM_PARAM_SPEC.to_attrs(),
@@ -299,20 +404,6 @@ class StandardPipeline:
         ]
 
         return stages
-
-    def _fit_n_tiles(self) -> int:
-        """Spatial tile count for the per-pixel fit: ~4 tasks per Dask worker.
-
-        Reads the worker count from the active client so the fit is split into
-        enough tiles to keep every worker busy without over-fragmenting the work.
-        Falls back to a single worker when no client is connected (e.g. when the
-        stages are declared for inspection without running).
-        """
-        n_workers = 1
-        if self._active_client is not None:
-            workers = cast("dict[str, Any]", self._active_client.scheduler_info()["workers"])
-            n_workers = len(workers)
-        return tiles_for_workers(n_workers)
 
     @staticmethod
     def _validate_stages(stages: list[PipelineStage]) -> None:
@@ -372,8 +463,8 @@ class StandardPipeline:
                     )
             produced.add(stage.output_name)
 
-    def _execute_pipeline(self, stages: list[PipelineStage], client: Client) -> None:
-        """Execute all pipeline stages in dependency order."""
+    def _execute_pipeline(self, stages: list[PipelineStage], ctx: StageContext) -> None:
+        """Execute all pipeline stages in dependency order on the context's client."""
         results: dict[str, da.Array] = {}  # Cache already-executed outputs
         output_paths: dict[str, Path] = {}  # output_name -> actual output path
 
@@ -389,17 +480,21 @@ class StandardPipeline:
             # Get input arrays from cache (empty mapping for source stages)
             inputs = {inp: results[inp] for inp in stage.inputs}
 
-            # Build the (lazy) computation for this stage
-            result = stage.compute_fn(inputs)
+            # Build the (lazy) computation for this stage. The client is bound
+            # as current for the duration of the call so eager computes inside
+            # a compute_fn (e.g. the slope statistics in mask_bad_slopes) run on
+            # this pipeline's cluster instead of an arbitrary ambient scheduler.
+            with ctx.client.as_current():
+                result = stage.compute_fn(inputs, ctx)
 
             output_path = self.paths.temp_root / stage.output_name
             output_paths[stage.output_name] = output_path
 
-            # Write to Zarr (uses the provided Dask client)
+            # Write to Zarr (uses the pipeline's Dask client)
             _logger.info("Writing %s to %s", stage.name, output_path)
 
             t0 = time.perf_counter()
-            self._write_to_zarr(result, output_path, client)
+            self._write_to_zarr(result, output_path, ctx.client)
             elapsed = time.perf_counter() - t0
             _logger.info('Stage "%s" finished in %.2fs', stage.name, elapsed)
 
@@ -424,57 +519,11 @@ class StandardPipeline:
         with client.as_current():
             da.to_zarr(arr, str(path), overwrite=True)  # type: ignore[reportUnknownMemberType]
 
-    def _load_offset(self) -> da.Array:
-        """Load external offset if configured, otherwise return zeros.
-
-        Offset has shape (n_rows, n_cols) to broadcast with the 4D data array
-        of shape (n_frames, n_rows, n_reps, n_cols).
-        """
-        from apantias.storage.hdf5 import split_h5_dataset_path
-
-        ext = self.config.analysis.ext_offset
-        if ext is None or str(ext) == "None":
-            return da.zeros(  # type: ignore[reportUnknownVariableType]
-                (self.config.frame.n_rows, self.config.frame.n_cols),
-                chunks=-1,
-                dtype=np.float64,
-            )
-
-        # Check if it's an HDF5 reference or Zarr path
-        h5_ref = split_h5_dataset_path(ext)
-        if h5_ref is not None:
-            # HDF5 file: load as dask array (small, so eager reading is fine)
-            from apantias.storage.hdf5 import load_h5_dataset
-
-            file_path, dataset_name = h5_ref
-            return load_h5_dataset(file_path, dataset_name)
-        else:
-            # Zarr path
-            return da.from_zarr(ext)  # type: ignore[reportUnknownVariableType]
-
-    def _resolve_offset(self, inputs: dict[str, da.Array]) -> da.Array:
-        """Return external offset if configured, otherwise return the median.
-
-        Args:
-            inputs: Dictionary of upstream stage outputs, must contain 'median'.
-
-        Returns:
-            Offset array with shape (n_rows, n_cols) or (n_rows, n_reps, n_cols).
-            If ext_offset is configured, load it and return. Otherwise return the
-            computed median from inputs.
-        """
-        ext = self.config.analysis.ext_offset
-        if ext is not None and str(ext) != "None":
-            # Load external offset
-            return self._load_offset()
-        # No external offset: use the median
-        return inputs["median"]
-
-    def _to_pipeline_registry(self, stages: list[PipelineStage]) -> Pipeline:
+    def _to_pipeline_registry(self, stages: list[PipelineStage], config: AppSettings) -> Pipeline:
         """Convert stages to Pipeline registry for archiving."""
         from apantias.storage.outputs import Pipeline
 
-        p = Pipeline(self.config.analysis)
+        p = Pipeline(config.analysis)
         for stage in stages:
             arr = da.from_zarr(self.paths.temp_root / stage.output_name)  # type: ignore[reportUnknownVariableType]
             p.declare(

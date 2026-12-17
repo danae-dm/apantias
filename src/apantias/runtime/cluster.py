@@ -14,6 +14,11 @@ from apantias.runtime import resources
 
 _logger = logging.getLogger(__name__)
 
+#: Below this many workers the pipeline still runs, but progress is slow and a
+#: warning is logged. The recommendation lives in one place (``warn_small_cluster``)
+#: so the cluster startup and the preflight resource check cannot drift apart.
+RECOMMENDED_WORKERS = 4
+
 # these environment variables ensure that numpy runs single threaded. we want only one thread running per core.
 env_vars = {
     "MKL_NUM_THREADS": "1",
@@ -67,6 +72,21 @@ def resolve_worker_memory(
 _resolve_worker_memory = resolve_worker_memory
 
 
+def warn_small_cluster(n_workers: int) -> None:
+    """Warn (do not fail) when fewer than the recommended number of workers is available.
+
+    Small clusters are allowed: the pipeline runs, slowly, with a single
+    worker. Used by ``init`` and by the preflight resource check so both report
+    the same recommendation.
+    """
+    if n_workers < RECOMMENDED_WORKERS:
+        _logger.warning(
+            "Only %d Dask worker(s) available (recommended: >= %d). The pipeline will run, but expect slow progress.",
+            n_workers,
+            RECOMMENDED_WORKERS,
+        )
+
+
 def init(
     local_dir: str | Path,
     *,
@@ -74,6 +94,13 @@ def init(
     dashboard: bool = True,
     use_nanny: bool = True,
 ) -> tuple[Client, LocalCluster]:
+    """Start a ``LocalCluster`` sized to the current allocation.
+
+    The worker count is derived from the detected CPU/memory allocation
+    (SLURM environment, cgroup limits, then psutil). Fewer workers than
+    ``RECOMMENDED_WORKERS`` only logs a warning — small machines are allowed,
+    they are just slow. Only ``n_workers < 1`` refuses to start.
+    """
     # Always use the resources actually available to this process.  Manual
     # core/RAM overrides are not supported because the pipeline is designed
     # to scale to the allocation while respecting the per-worker memory floor.
@@ -92,12 +119,12 @@ def init(
     # is large enough to honor it), reduce the worker count instead of running
     # many memory-starved workers.
     n_workers, per_worker_mb = _resolve_worker_memory(detected_cores, total_ram_mb, min_worker_memory_mb)
-    if n_workers < 4:
+    if n_workers < 1:
         raise RuntimeError(
-            f"Insufficient resources for Dask cluster: only {n_workers} worker(s) can be "
-            f"started while guaranteeing {min_worker_memory_mb} MB RAM per worker "
-            f"(available: {detected_cores} cores, {total_ram_mb} MB RAM). At least 4 workers are required."
+            f"Refusing to start a Dask cluster with {n_workers} worker(s) "
+            f"(detected: {detected_cores} cores, {total_ram_mb} MB RAM)."
         )
+    warn_small_cluster(n_workers)
     _logger.info(
         "Dask worker memory: %d MB per worker on %d workers.",
         per_worker_mb,
@@ -126,7 +153,7 @@ def init(
         assert scheduler is not None  # LocalCluster populates this once started
         port = scheduler.port
         _logger.info("Dask dashboard running on port %d (localhost only)", port)
-        _logger.info("SSH tunnel: ssh -N -L 8787:%s:%d user@cbe.vbc.ac.at", get_node_name(), port)
+        _logger.info("SSH tunnel: ssh -N -L 8787:%s:%d", get_node_name(), port)
         _logger.info("Access in browser: http://localhost:8787")
     else:
         _logger.info("No dashboard created.")

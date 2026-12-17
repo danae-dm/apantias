@@ -48,6 +48,16 @@ def test_frame_chunk_size() -> None:
     assert _frame_chunk_size(200, 64, 64, 1) == 1
 
 
+def test_frame_chunk_size_float32_dtype() -> None:
+    """4-byte data (sign flip widens uint16 to float32) must halve the chunk frame count."""
+    # bytes_per_frame = 64 * 200 * 64 * 4 = 3,276,800
+    # target 100MB => 32 frames, rounded down to nearest 10 -> 30
+    assert _frame_chunk_size(200, 64, 64, 100 * 1024 * 1024, bytes_per_element=4) == 30
+    assert _frame_chunk_size(200, 64, 64, 100 * 1024 * 1024, bytes_per_element=4) < _frame_chunk_size(
+        200, 64, 64, 100 * 1024 * 1024
+    )
+
+
 def test_frame_chunk_size_asymmetric() -> None:
     # bytes_per_frame = rows * nreps * cols * 2 = 3 * 2 * 4 * 2 = 48
     assert _frame_chunk_size(2, 3, 4, 480) == 10  # 10 frames exactly -> 10
@@ -371,6 +381,34 @@ def test_h5_to_zarr_slicing(tmp_path: Path) -> None:
     result = np.asarray(zarr.open_array(str(result_path), mode="r")[:])
     expected = data[[1, 3]][:, :, [0, 1], :]
     assert result.shape == (2, 3, 2, 5)
+    np.testing.assert_array_equal(result, expected)
+
+
+def test_h5_to_zarr_step_ranges_with_sign_flip(tmp_path: Path) -> None:
+    """frames_range and nreps_range with step != 1 select (and negate) the right values.
+
+    With the sign flip the output dtype must be float32 holding the negated
+    selection of exactly the configured frames and repetitions.
+    """
+    h5_path = tmp_path / "input.h5"
+    data = np.arange(7 * 3 * 5 * 4, dtype=np.uint16).reshape(7, 3, 5, 4)
+    with h5py.File(h5_path, "w") as f:
+        f.create_dataset("data", data=data)
+
+    frame = FrameSettings(n_frames=7, n_rows=3, n_reps=5, n_cols=4)
+    analysis = AnalysisSettings(
+        raw_sign_flip=True,
+        nreps_range=RangeSpec(start=1, stop=5, step=2),  # reps 1, 3
+        frames_range=RangeSpec(start=0, stop=7, step=3),  # frames 0, 3, 6
+    )
+
+    zarr_path = tmp_path / "stepped.zarr/ds"
+    result_path = h5_to_zarr(h5_path, str(zarr_path), frame, analysis)
+
+    result = np.asarray(zarr.open_array(str(result_path), mode="r")[:])
+    expected = data[[0, 3, 6]][:, :, [1, 3], :].astype(np.float32) * -1
+    assert result.shape == (3, 3, 2, 4)
+    assert result.dtype == np.dtype("float32")
     np.testing.assert_array_equal(result, expected)
 
 

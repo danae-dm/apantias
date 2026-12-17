@@ -3,6 +3,7 @@
 # h5py/zarr ship incomplete stubs; relax the strict unknown-type checks here.
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 
+import logging
 from pathlib import Path
 
 import h5py  # pyright: ignore[reportMissingTypeStubs]
@@ -115,16 +116,25 @@ def test_ext_offset_zarr_nested_array_ok(tmp_path: Path) -> None:
     assert validator.ctx.ext_offset_shape == (RAW_SHAPE[1], RAW_SHAPE[2], RAW_SHAPE[3])
 
 
-def test_preflight_fails_when_resources_insufficient(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Too few effective workers (<4) for the configured memory floor is a preflight error."""
+def test_preflight_warns_when_cluster_small(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A small allocation is a warning, not a preflight error: the pipeline still runs."""
     monkeypatch.setattr("apantias.runtime.resources.get_resources", lambda: (2, 4096))
     config, _ = _make_config(tmp_path, None)
-    with pytest.raises(PreflightError, match="At least 4 workers are required"):
-        PreflightValidator(config).validate(quiet=True)
+    with caplog.at_level(logging.WARNING, logger="apantias.runtime.cluster"):
+        enriched = PreflightValidator(config).validate(quiet=True)
+    assert any("2 Dask worker" in message for message in caplog.messages)
+    assert enriched.analysis.h5_file == config.analysis.h5_file
 
 
-def test_preflight_passes_with_sufficient_resources(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Enough cores and RAM to start at least 4 workers should pass preflight."""
+def test_preflight_passes_with_sufficient_resources(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A recommended-size allocation passes preflight without a small-cluster warning."""
     monkeypatch.setattr("apantias.runtime.resources.get_resources", lambda: (4, 32768))
     config, _ = _make_config(tmp_path, None)
-    PreflightValidator(config).validate(quiet=True)
+    with caplog.at_level(logging.WARNING, logger="apantias.runtime.cluster"):
+        enriched = PreflightValidator(config).validate(quiet=True)
+    assert not any("Dask worker" in message for message in caplog.messages)
+    assert enriched.analysis.h5_file == config.analysis.h5_file
