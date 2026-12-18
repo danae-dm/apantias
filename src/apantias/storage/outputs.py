@@ -31,6 +31,13 @@ class Stage:
     is_archived: bool = False
     attrs: dict[str, Any] = field(default_factory=dict[str, Any])
     """Extra dataset metadata (e.g. ``param_names``) written to both Zarr and HDF5."""
+    archive_chunks: tuple[int, ...] | None = None
+    """Optional chunk shape for the HDF5 archive.
+
+    If ``None``, :func:`~apantias.storage.hdf5.write_analysis_outputs_to_h5`
+    chooses a chunk shape automatically. Stages that produce arrays without a
+    frame axis can use this to override the default axis-0 chunking.
+    """
 
 
 @dataclass
@@ -60,6 +67,7 @@ class Pipeline:
         is_archived: bool | None = None,
         tags: list[dict[str, Any]] | None = None,
         attrs: dict[str, Any] | None = None,
+        archive_chunks: tuple[int, ...] | None = None,
     ) -> da.Array:
         """Register a new pipeline product and return its dask array unchanged.
 
@@ -84,6 +92,9 @@ class Pipeline:
         attrs:
             Extra metadata copied onto the Zarr array and, for archived stages,
             onto the HDF5 dataset (e.g. ``ParamSpec.to_attrs()``).
+        archive_chunks:
+            Optional chunk shape used when writing this stage to the HDF5 archive.
+            Must divide the array shape along every axis.
         """
         if name in self._stages:
             raise ValueError(f"Stage '{name}' has already been declared")
@@ -105,6 +116,7 @@ class Pipeline:
             path=self._resolve_path(name),
             is_archived=merged["is_archived"],
             attrs=dict(attrs or {}),
+            archive_chunks=archive_chunks,
         )
         self._stages[name] = stage
         return array

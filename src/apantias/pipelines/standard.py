@@ -41,7 +41,8 @@ import dask.array as da
 import zarr
 
 from apantias.fitting import GMM_PARAM_SPEC, fit_to_pixel_params
-from apantias.processing import apply_pixelwise, stats, tiles_for_workers
+from apantias.pipelines.fit_stages import make_pixel_fit_stage
+from apantias.processing import stats, tiles_for_workers
 from apantias.storage.outputs import ARCHIVE
 
 if TYPE_CHECKING:
@@ -151,15 +152,6 @@ def _compute_signals(inputs: dict[str, da.Array], ctx: StageContext) -> da.Array
     return stats.compute_signals_mean(inputs["signals_slope_corr"])
 
 
-def _compute_pixel_fit(inputs: dict[str, da.Array], ctx: StageContext) -> da.Array:
-    return apply_pixelwise(
-        inputs["signals"],
-        fit_to_pixel_params,
-        n_params=GMM_PARAM_SPEC.n_params,
-        n_tiles=ctx.fit_n_tiles(),
-    )
-
-
 @dataclass
 class PipelineStage:
     """A single stage in the analysis pipeline.
@@ -201,6 +193,14 @@ class PipelineStage:
 
     Fits use this to attach a :class:`~apantias.fitting.ParamSpec`'s labels
     (e.g. ``param_names``) so every output parameter is self-describing.
+    """
+
+    archive_chunks: tuple[int, ...] | None = None
+    """Optional chunk shape for the HDF5 archive.
+
+    If ``None``, :func:`~apantias.storage.hdf5.write_analysis_outputs_to_h5`
+    computes a chunk shape automatically. Use this for outputs whose first axis
+    is not a frame axis.
     """
 
 
@@ -392,14 +392,11 @@ class StandardPipeline:
                 is_archived=True,
             ),
             # Per-pixel fit of the averaged signal (reps are already collapsed).
-            PipelineStage(
-                name="pixel_fit",
-                output_name="pixel_fit",
-                inputs=["signals"],
-                compute_fn=_compute_pixel_fit,
+            make_pixel_fit_stage(
+                "pixel_fit",
+                fit_to_pixel_params,
+                GMM_PARAM_SPEC,
                 description="Per-pixel 3-Gaussian-mixture fit of the averaged signal",
-                is_archived=True,
-                attrs=GMM_PARAM_SPEC.to_attrs(),
             ),
         ]
 
@@ -532,6 +529,7 @@ class StandardPipeline:
                 description=stage.description,
                 tags=[ARCHIVE] if stage.is_archived else [],
                 attrs=stage.attrs,
+                archive_chunks=stage.archive_chunks,
             )
         return p
 

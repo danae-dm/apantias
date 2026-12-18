@@ -10,6 +10,7 @@ from typing import Any
 import dask.array as da
 import h5py  # pyright: ignore[reportMissingTypeStubs]
 import numpy as np
+import pytest
 import zarr
 
 from apantias.settings import AnalysisSettings, AppSettings
@@ -84,3 +85,40 @@ def test_write_analysis_outputs_copies_stage_attrs(tmp_path: Path) -> None:
         ds: Any = f["pixel_fit"]
         assert [str(x) for x in ds.attrs["param_names"]] == ["w1", "w2", "sigma"]
         assert ds.attrs["source_stage"] == "signals"
+
+
+def test_write_analysis_outputs_uses_archive_chunks(tmp_path: Path) -> None:
+    """A stage can override the automatic archive chunk shape."""
+    analysis = AnalysisSettings(zarr_temp=tmp_path / "temp.zarr")
+    pipeline = Pipeline(analysis)
+    data = np.zeros((6, 8), dtype="float64")
+    arr = da.from_array(data, chunks=data.shape)  # type: ignore[reportArgumentType]
+    pipeline.declare("spatial", arr, "Spatial map", tags=[ARCHIVE], archive_chunks=(2, 4))
+    zarr.open_array(
+        str(pipeline.path("spatial")), mode="w", shape=data.shape, chunks=data.shape, dtype="float64", zarr_format=3
+    )[:] = data
+
+    h5_path = tmp_path / "archive.h5"
+    write_analysis_outputs_to_h5(pipeline, h5_path, config=AppSettings(analysis=analysis))
+
+    with h5py.File(h5_path, "r") as f:
+        ds: Any = f["spatial"]
+        assert tuple(ds.shape) == (6, 8)
+        assert tuple(ds.chunks) == (2, 4)
+        assert ds.compression == "lzf"
+
+
+def test_write_analysis_outputs_rejects_bad_archive_chunks(tmp_path: Path) -> None:
+    """archive_chunks must divide the array shape along each axis."""
+    analysis = AnalysisSettings(zarr_temp=tmp_path / "temp.zarr")
+    pipeline = Pipeline(analysis)
+    data = np.zeros((6, 8), dtype="float64")
+    arr = da.from_array(data, chunks=data.shape)  # type: ignore[reportArgumentType]
+    pipeline.declare("spatial", arr, "Spatial map", tags=[ARCHIVE], archive_chunks=(2, 5))
+    zarr.open_array(
+        str(pipeline.path("spatial")), mode="w", shape=data.shape, chunks=data.shape, dtype="float64", zarr_format=3
+    )[:] = data
+
+    h5_path = tmp_path / "archive.h5"
+    with pytest.raises(ValueError, match="does not divide"):
+        write_analysis_outputs_to_h5(pipeline, h5_path, config=AppSettings(analysis=analysis))

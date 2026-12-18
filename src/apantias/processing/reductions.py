@@ -109,10 +109,12 @@ def tiles_for_workers(n_workers: int, *, tasks_per_worker: int = 4) -> int:
 
 def apply_pixelwise(
     data: da.Array,
-    func: Callable[[npt.NDArray[Any]], npt.NDArray[Any]],
+    func: Callable[..., npt.NDArray[Any]],
     n_params: int,
     *,
     n_tiles: int = 1,
+    func_args: tuple[Any, ...] = (),
+    func_kwargs: dict[str, Any] | None = None,
 ) -> da.Array:
     """Apply ``func`` to each pixel's time series.
 
@@ -122,14 +124,19 @@ def apply_pixelwise(
         2D array of shape ``(n_frames, n_pixels)`` or 3D array of shape
         ``(n_frames, n_rows, n_cols)``.
     func:
-        Function that takes a 1D time series of shape ``(n_frames,)`` and returns
-        a 1D array of shape ``(n_params,)``.
+        Function that takes a 1D time series of shape ``(n_frames,)`` followed by
+        ``*func_args`` and ``**func_kwargs``, and returns a 1D array of shape
+        ``(n_params,)``.
     n_params:
         Number of scalar values returned by ``func`` for each pixel.
     n_tiles:
         Target number of spatial tiles (Dask tasks). The actual number may differ
         slightly when ``n_tiles`` does not factor cleanly into the spatial
         dimensions. ``n_tiles=1`` means one task processes all pixels.
+    func_args:
+        Extra positional arguments forwarded to ``func`` after the time series.
+    func_kwargs:
+        Extra keyword arguments forwarded to ``func``.
 
     Returns
     -------
@@ -150,21 +157,25 @@ def apply_pixelwise(
 
     rechunked = data.rechunk((n_frames, *tile_shape))  # type: ignore[reportArgumentType]
 
-    def _apply_to_block(block: npt.NDArray[Any]) -> npt.NDArray[Any]:
+    extra_kwargs = func_kwargs or {}
+
+    def _apply_to_block(block: npt.NDArray[Any], *args: Any, **kwargs: Any) -> npt.NDArray[Any]:
         block_spatial = block.shape[1:]
         out = np.empty((*block_spatial, n_params), dtype=np.float64)
         for idx in np.ndindex(*block_spatial):
             series = block[(slice(None), *idx)]
-            out[idx] = np.asarray(func(series))
+            out[idx] = np.asarray(func(series, *args, **kwargs))
         return out
 
     return da.map_blocks(  # type: ignore[reportUnknownMemberType]
         _apply_to_block,
         rechunked,
+        *func_args,
         chunks=(*tile_shape, n_params),
         drop_axis=0,
         new_axis=len(spatial_shape),
         dtype=np.float64,
+        **extra_kwargs,
     )
 
 

@@ -36,7 +36,7 @@ def _archive_chunk_shape(shape: tuple[int, ...], dtype: np.dtype[Any], threshold
     """Return an HDF5 chunk shape for *shape*/*dtype* that respects *threshold_bytes*.
 
     If the total array fits below the threshold, the full array shape is used
-    (single chunk).  Otherwise the array is chunked along the first (frame) axis
+    (single chunk).  Otherwise the array is chunked along the first (lead) axis
     so that each chunk is at most *threshold_bytes*.
     """
     if not shape:
@@ -50,6 +50,17 @@ def _archive_chunk_shape(shape: tuple[int, ...], dtype: np.dtype[Any], threshold
     frame_chunk = max(1, threshold_bytes // bytes_per_frame)
     frame_chunk = min(frame_chunk, shape[0])
     return (frame_chunk, *shape[1:])
+
+
+def _validate_archive_chunks(shape: tuple[int, ...], chunks: tuple[int, ...]) -> None:
+    """Validate a user-supplied HDF5 chunk shape against an array shape."""
+    if len(chunks) != len(shape):
+        raise ValueError(f"archive_chunks has {len(chunks)} dimensions, expected {len(shape)} for shape {shape}")
+    for axis, (chunk_size, dim_size) in enumerate(zip(chunks, shape, strict=True), start=1):
+        if chunk_size <= 0:
+            raise ValueError(f"archive_chunks must be positive, got {chunk_size} on axis {axis}")
+        if dim_size % chunk_size != 0:
+            raise ValueError(f"archive_chunks axis {axis} ({chunk_size}) does not divide array dimension ({dim_size})")
 
 
 def _read_h5_batch(
@@ -180,12 +191,17 @@ def write_analysis_outputs_to_h5(
     with h5py.File(h5_path, "w") as f:
         for stage in pipeline.archived():
             arr = zarr.open_array(str(stage.path), mode="r")
-            chunks = _archive_chunk_shape(arr.shape, arr.dtype, chunk_threshold_bytes)
-            compression = "gzip" if chunks == arr.shape else "lzf"
+            shape = arr.shape
+            if stage.archive_chunks is not None:
+                chunks = tuple(stage.archive_chunks)
+                _validate_archive_chunks(shape, chunks)
+            else:
+                chunks = _archive_chunk_shape(shape, arr.dtype, chunk_threshold_bytes)
+            compression = "gzip" if chunks == shape else "lzf"
 
             ds = f.create_dataset(
                 stage.name,
-                shape=arr.shape,
+                shape=shape,
                 dtype=arr.dtype,
                 chunks=chunks,
                 compression=compression,
@@ -196,8 +212,12 @@ def write_analysis_outputs_to_h5(
             for key, value in stage.attrs.items():
                 ds.attrs[key] = value
 
-            for batch_start in range(0, arr.shape[0], chunks[0]):
-                batch_end = min(batch_start + chunks[0], arr.shape[0])
+            if not shape:
+                ds[()] = np.asarray(arr[()])
+                continue
+
+            for batch_start in range(0, shape[0], chunks[0]):
+                batch_end = min(batch_start + chunks[0], shape[0])
                 ds[batch_start:batch_end] = np.asarray(arr[batch_start:batch_end])
 
         # Self-documenting archive: embed the full run settings as YAML text.

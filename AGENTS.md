@@ -111,11 +111,18 @@ type-only dependencies (as done in `pipelines/standard.py`).
   (the repetition axis is collapsed first), and emits one stacked array with a
   trailing parameter axis, e.g. `(n_rows, n_cols, n_params)`.
 - **Every fit owns a `ParamSpec`** (`apantias.fitting.params.ParamSpec`), declared
-  next to the fit function. The spec is the single source of truth for the
-  parameter *order and labels*: pass `n_params=spec.n_params` to
+  next to the fit function. The spec is the single source of truth for the parameter
+  *order and labels*: pass `n_params=spec.n_params` to
   `apply_pixelwise` and attach `attrs=spec.to_attrs()` to the stage. Never
   hard-code parameter names or ordering in more than one place. Add new
   algorithms as new `(fn, ParamSpec)` pairs, not by editing existing ones.
+- **Register fit stages with `make_pixel_fit_stage`.** New fit algorithms are
+  added as `(fit_fn, ParamSpec)` pairs in `apantias.fitting` and registered with
+  `make_pixel_fit_stage(...)` from `apantias.pipelines.fit_stages`. The factory
+  wires `apply_pixelwise`, `n_params=spec.n_params`, worker-scaled tiling, and
+  `attrs=spec.to_attrs()` together. Algorithm-specific settings are passed via
+  `func_args`/`func_kwargs` so the per-pixel function remains a pure, picklable
+  callable.
 - **Labeled outputs are self-describing.** Stage `attrs` are written to both the
   Zarr array and the archived HDF5 dataset, so a fit's `param_names`,
   `param_units` and `param_descriptions` are readable from either store alone.
@@ -265,6 +272,9 @@ edits this file or applies them to the project:
 - **New pipelines are sibling modules.** Add new analysis pipelines as new
   modules under `src/apantias/pipelines/`, following the same step-isolated
   pattern.
+- **Stages may declare an optional `archive_chunks` hint.** Use it when a
+  stage's first axis is not a frame axis so the final HDF5 chunk layout stays
+  sensible for arbitrary array outputs.
 
 <a id="sandbox"></a>
 ### Sandbox

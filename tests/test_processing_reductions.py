@@ -62,25 +62,29 @@ def test_apply_pixelwise_3d_asymmetric() -> None:
     np.testing.assert_allclose(computed, expected)  # type: ignore[call-overload]
 
 
+def _mean_only(t: npt.NDArray[Any]) -> npt.NDArray[Any]:
+    return np.array([t.mean()])
+
+
 def test_apply_pixelwise_rejects_zero_params() -> None:
     data: npt.NDArray[np.float64] = np.zeros((3, 4), dtype=np.float64)
     d = _from_array(data, chunks=(3, 4))
     with pytest.raises(ValueError, match="n_params must be >= 1"):
-        apply_pixelwise(d, lambda t: np.array([t.mean()]), n_params=0)
+        apply_pixelwise(d, _mean_only, n_params=0)
 
 
 def test_apply_pixelwise_rejects_bad_ndim() -> None:
     data: npt.NDArray[np.float64] = np.zeros((3, 4, 5, 6), dtype=np.float64)
     d = _from_array(data, chunks=(3, 4, 5, 6))
     with pytest.raises(ValueError, match="2D or 3D"):
-        apply_pixelwise(d, lambda t: np.array([t.mean()]), n_params=1)
+        apply_pixelwise(d, _mean_only, n_params=1)
 
 
 def test_apply_pixelwise_clamps_excess_tiles() -> None:
     """Asking for more tiles than pixels still produces a correct result."""
     data: npt.NDArray[np.float64] = np.arange(5 * 3 * 4, dtype=np.float64).reshape(5, 3, 4)
     d = _from_array(data, chunks=(5, 3, 4))
-    result = apply_pixelwise(d, lambda t: np.array([t.mean()]), n_params=1, n_tiles=100)
+    result = apply_pixelwise(d, _mean_only, n_params=1, n_tiles=100)
     assert result.compute().shape == (3, 4, 1)  # type: ignore[assignment]
 
 
@@ -140,3 +144,31 @@ def test_apply_pixelwise_failed_pixels_are_marked_unconverged() -> None:
     assert computed.shape == (3, 4, GMM_PARAM_SPEC.n_params)
     assert np.all(np.isnan(computed[..., :-1]))  # type: ignore[call-overload]
     assert np.all(computed[..., -1] == 0.0)  # type: ignore[call-overload]
+
+
+def test_apply_pixelwise_forwards_func_args_and_kwargs() -> None:
+    """Extra positional and keyword arguments are forwarded to the per-pixel function."""
+    n_frames, n_pixels = 4, 6
+    data: npt.NDArray[np.float64] = np.arange(n_frames * n_pixels, dtype=np.float64).reshape(n_frames, n_pixels)
+    d = _from_array(data, chunks=(n_frames, n_pixels))
+
+    def func(t: npt.NDArray[Any], scale: float, *, offset: float = 0.0) -> npt.NDArray[Any]:
+        return np.array([t.mean() * scale + offset, t.std()])
+
+    result = apply_pixelwise(
+        d,
+        func,
+        n_params=2,
+        n_tiles=2,
+        func_args=(2.0,),
+        func_kwargs={"offset": 10.0},
+    )
+
+    computed = result.compute()  # type: ignore[assignment]
+    assert computed.shape == (n_pixels, 2)
+    expected = np.empty((n_pixels, 2), dtype=np.float64)
+    for p in range(n_pixels):
+        series = data[:, p]
+        expected[p, 0] = series.mean() * 2.0 + 10.0
+        expected[p, 1] = series.std()
+    np.testing.assert_allclose(computed, expected)  # type: ignore[call-overload]
